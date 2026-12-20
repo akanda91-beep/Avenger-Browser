@@ -3,6 +3,8 @@ import WebKit
 import Combine
 import UIKit
 import AVKit
+import AVFoundation
+import Network
 import UniformTypeIdentifiers
 
 // MARK: - Data Models
@@ -37,10 +39,14 @@ struct AvengerDetectedVideo: Identifiable, Hashable {
     var referer: String
     var sortScore: Int
     var estimatedBytes: Int64?
+    var durationSeconds: Double = 0
+    var isLikelyAd: Bool = false
 }
 
 enum AvengerDownloadStatus: String, Codable {
     case downloading
+    case paused
+    case waitingForNetwork
     case merging
     case completed
     case failed
@@ -52,13 +58,17 @@ struct AvengerDownloadTaskItem: Identifiable, Codable, Equatable {
     var title: String
     var qualityLabel: String
     var sourceURL: String
+    var refererURL: String
+    var format: String
     var localFileName: String
     var status: AvengerDownloadStatus
     var progress: Double
     var downloadedBytes: Int64
     var totalBytes: Int64
     var speedBytesPerSec: Double
+    var statusNote: String?
     var errorMessage: String?
+    var useTurboMode: Bool
     var createdAt: Date = Date()
 }
 
@@ -106,8 +116,20 @@ private func avengerFormatBytes(_ bytes: Int64) -> String {
 }
 
 private func avengerFormatSpeed(_ bytesPerSec: Double) -> String {
-    guard bytesPerSec > 0 else { return "Starting..." }
+    guard bytesPerSec > 0 else { return "Connecting..." }
     return "\(avengerFormatBytes(Int64(bytesPerSec)))/s"
+}
+
+private func avengerFormatDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds >= 1 else { return "" }
+    let total = Int(seconds)
+    let hrs = total / 3600
+    let mins = (total % 3600) / 60
+    let secs = total % 60
+    if hrs > 0 {
+        return String(format: "%d:%02d:%02d", hrs, mins, secs)
+    }
+    return String(format: "%d:%02d", mins, secs)
 }
 
 private extension Color {
@@ -235,6 +257,7 @@ final class AvengerKeyboardObserver: ObservableObject {
 
 private enum AvengerDesktopSpoof {
     static let desktopPCUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    static let mobileSafariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
 
     static let spoofJS = #"""
     (function() {
@@ -365,7 +388,7 @@ private enum AvengerDesktopSpoof {
     """#
 }
 
-// MARK: - Video Sniffer + Floating Above-Video Download Button Script
+// MARK: - Video Sniffer + Floating Above-Video Download & Refresh Buttons
 
 private enum AvengerVideoSniffer {
     static let networkHookJS = #"""
@@ -374,6 +397,26 @@ private enum AvengerVideoSniffer {
         window.__avengerVideoSnifferReady = true;
 
         var seen = new Set();
+        window.__avengerClearSeen = function() {
+            seen.clear();
+        };
+
+        var adKeywords = [
+            'doubleclick', 'googlesyndication', 'googleadservices', 'adservice',
+            'exoclick', 'exosrv', 'realsrv', 'juicyads', 'trafficjunky', 'trafficfactory',
+            'popads', 'popcash', 'adsterra', 'hilltopads', 'vast', 'vpaid',
+            'preroll', 'pre-roll', 'midroll', 'adserver', 'adclick', 'syndication',
+            '/ads/', '_ad.', '-ad.', 'sponsor', 'promo_video', 'commercial'
+        ];
+
+        function isLikelyAdUrl(url, duration) {
+            var lower = String(url || '').toLowerCase();
+            for (var i = 0; i < adKeywords.length; i++) {
+                if (lower.indexOf(adKeywords[i]) !== -1) return true;
+            }
+            if (duration && duration > 0 && duration < 22) return true;
+            return false;
+        }
 
         function postMsg(payload) {
             try {
@@ -387,12 +430,40 @@ private enum AvengerVideoSniffer {
             try { return new URL(url, window.location.href).href; } catch (e) { return url; }
         }
 
+        function guessQuality(lower) {
+            if (lower.indexOf('2160') !== -1 || lower.indexOf('4k') !== -1) return '2160p 4K';
+            if (lower.indexOf('1440') !== -1) return '1440p QHD';
+            if (lower.indexOf('1080') !== -1) return '1080p Full HD';
+            if (lower.indexOf('720') !== -1) return '720p HD';
+            if (lower.indexOf('480') !== -1) return '480p SD';
+            if (lower.indexOf('360') !== -1) return '360p';
+            if (lower.indexOf('240') !== -1) return '240p';
+            return 'Direct Video';
+        }
+
+        function reportStream(url, quality, format, title, size, duration) {
+            if (!url || url.indexOf('blob:') === 0 || seen.has(url)) return;
+            seen.add(url);
+            var dur = (typeof duration === 'number' && isFinite(duration) && duration > 0) ? duration : 0;
+            postMsg({
+                type: 'stream',
+                url: url,
+                quality: quality || 'Direct Video',
+                format: format || 'MP4',
+                title: title || document.title || 'Video',
+                referer: window.location.href,
+                size: size || 0,
+                duration: dur,
+                isAd: isLikelyAdUrl(url, dur)
+            });
+        }
+
         function classifyUrl(rawUrl) {
             if (!rawUrl || typeof rawUrl !== 'string') return null;
             if (rawUrl.indexOf('blob:') === 0 || rawUrl.indexOf('data:') === 0) return null;
             var abs = resolveAbs(rawUrl);
             var lower = abs.toLowerCase();
-            if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('format=m3u8') !== -1 || lower.indexOf('manifest') !== -1 && lower.indexOf('m3u8') !== -1) {
+            if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('format=m3u8') !== -1) {
                 return { url: abs, format: 'HLS', quality: 'Auto (HLS)' };
             }
             if (lower.indexOf('.mp4') !== -1 || lower.indexOf('mime=video%2fmp4') !== -1 || lower.indexOf('mime=video/mp4') !== -1) {
@@ -407,31 +478,6 @@ private enum AvengerVideoSniffer {
             return null;
         }
 
-        function guessQuality(lower) {
-            if (lower.indexOf('2160') !== -1 || lower.indexOf('4k') !== -1) return '2160p 4K';
-            if (lower.indexOf('1440') !== -1) return '1440p QHD';
-            if (lower.indexOf('1080') !== -1) return '1080p Full HD';
-            if (lower.indexOf('720') !== -1) return '720p HD';
-            if (lower.indexOf('480') !== -1) return '480p SD';
-            if (lower.indexOf('360') !== -1) return '360p';
-            if (lower.indexOf('240') !== -1) return '240p';
-            return 'Direct Video';
-        }
-
-        function reportStream(url, quality, format, title, size) {
-            if (!url || url.indexOf('blob:') === 0 || seen.has(url)) return;
-            seen.add(url);
-            postMsg({
-                type: 'stream',
-                url: url,
-                quality: quality || 'Direct Video',
-                format: format || 'MP4',
-                title: title || document.title || 'Video',
-                referer: window.location.href,
-                size: size || 0
-            });
-        }
-
         window.__avengerReportStream = reportStream;
         window.__avengerClassifyUrl = classifyUrl;
         window.__avengerPostMsg = postMsg;
@@ -440,15 +486,16 @@ private enum AvengerVideoSniffer {
             try {
                 if (!data || !data.streamingData) return;
                 var title = (data.videoDetails && data.videoDetails.title) ? data.videoDetails.title : (document.title || 'YouTube Video');
+                var dur = (data.videoDetails && data.videoDetails.lengthSeconds) ? parseFloat(data.videoDetails.lengthSeconds) : 0;
                 if (data.streamingData.hlsManifestUrl) {
-                    reportStream(data.streamingData.hlsManifestUrl, 'Auto (HLS)', 'HLS', title, 0);
+                    reportStream(data.streamingData.hlsManifestUrl, 'Auto (HLS)', 'HLS', title, 0, dur);
                 }
                 var formats = data.streamingData.formats || [];
                 formats.forEach(function(f) {
                     if (f && f.url) {
                         var label = f.qualityLabel || (f.height ? (f.height + 'p') : 'MP4');
                         var size = f.contentLength ? parseInt(f.contentLength, 10) : 0;
-                        reportStream(f.url, label + ' (Audio+Video)', 'MP4', title, size);
+                        reportStream(f.url, label + ' (Audio+Video)', 'MP4', title, size, dur);
                     }
                 });
                 var adaptive = data.streamingData.adaptiveFormats || [];
@@ -456,7 +503,7 @@ private enum AvengerVideoSniffer {
                     if (f && f.url && f.mimeType && f.mimeType.indexOf('video/mp4') !== -1) {
                         var label = f.qualityLabel || (f.height ? (f.height + 'p') : 'HD Video');
                         var size = f.contentLength ? parseInt(f.contentLength, 10) : 0;
-                        reportStream(f.url, label + ' (Video)', 'MP4', title, size);
+                        reportStream(f.url, label + ' (Video)', 'MP4', title, size, dur);
                     }
                 });
             } catch (e) {}
@@ -464,7 +511,6 @@ private enum AvengerVideoSniffer {
 
         window.__avengerInspectYT = inspectYouTubeData;
 
-        // Hook fetch()
         var origFetch = window.fetch;
         if (origFetch) {
             window.fetch = function() {
@@ -472,16 +518,16 @@ private enum AvengerVideoSniffer {
                 try {
                     var reqUrl = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url ? args[0].url : '');
                     var match = classifyUrl(reqUrl);
-                    if (match) reportStream(match.url, match.quality, match.format, document.title, 0);
+                    if (match) reportStream(match.url, match.quality, match.format, document.title, 0, 0);
                 } catch (e) {}
                 return origFetch.apply(this, args).then(function(resp) {
                     try {
                         var rUrl = resp.url || '';
                         var ct = (resp.headers && resp.headers.get('content-type')) ? resp.headers.get('content-type').toLowerCase() : '';
                         if (ct.indexOf('mpegurl') !== -1 || rUrl.toLowerCase().indexOf('.m3u8') !== -1) {
-                            reportStream(rUrl, 'Auto (HLS)', 'HLS', document.title, 0);
+                            reportStream(rUrl, 'Auto (HLS)', 'HLS', document.title, 0, 0);
                         } else if (ct.indexOf('video/') !== -1) {
-                            reportStream(rUrl, guessQuality(rUrl.toLowerCase()), ct.indexOf('webm') !== -1 ? 'WEBM' : 'MP4', document.title, 0);
+                            reportStream(rUrl, guessQuality(rUrl.toLowerCase()), ct.indexOf('webm') !== -1 ? 'WEBM' : 'MP4', document.title, 0, 0);
                         } else if (rUrl.indexOf('/youtubei/v1/player') !== -1) {
                             resp.clone().json().then(inspectYouTubeData).catch(function() {});
                         }
@@ -491,14 +537,13 @@ private enum AvengerVideoSniffer {
             };
         }
 
-        // Hook XMLHttpRequest
         var origOpen = XMLHttpRequest.prototype.open;
         var origSend = XMLHttpRequest.prototype.send;
         XMLHttpRequest.prototype.open = function(method, url) {
             this.__avengerUrl = url;
             try {
                 var match = classifyUrl(url);
-                if (match) reportStream(match.url, match.quality, match.format, document.title, 0);
+                if (match) reportStream(match.url, match.quality, match.format, document.title, 0, 0);
             } catch (e) {}
             return origOpen.apply(this, arguments);
         };
@@ -508,9 +553,9 @@ private enum AvengerVideoSniffer {
                     var url = this.responseURL || this.__avengerUrl || '';
                     var ct = (this.getResponseHeader('content-type') || '').toLowerCase();
                     if (ct.indexOf('mpegurl') !== -1) {
-                        reportStream(url, 'Auto (HLS)', 'HLS', document.title, 0);
+                        reportStream(url, 'Auto (HLS)', 'HLS', document.title, 0, 0);
                     } else if (ct.indexOf('video/') !== -1) {
-                        reportStream(url, guessQuality(url.toLowerCase()), 'MP4', document.title, 0);
+                        reportStream(url, guessQuality(url.toLowerCase()), 'MP4', document.title, 0, 0);
                     } else if (url.indexOf('/youtubei/v1/player') !== -1 && this.responseText) {
                         inspectYouTubeData(JSON.parse(this.responseText));
                     }
@@ -526,12 +571,27 @@ private enum AvengerVideoSniffer {
         if (window.__avengerOverlayStarted) return;
         window.__avengerOverlayStarted = true;
 
-        var btnId = '__avenger_floating_dl_btn';
+        var wrapId = '__avenger_floating_dl_wrap';
+        var refreshBtnId = '__avenger_floating_rf_btn';
 
         function scanDOM() {
             try {
                 if (window.ytInitialPlayerResponse && window.__avengerInspectYT) {
                     window.__avengerInspectYT(window.ytInitialPlayerResponse);
+                }
+            } catch (e) {}
+
+            // Scan performance resource entries too (catches recently loaded m3u8/mp4 after ad finishes)
+            try {
+                if (window.performance && window.performance.getEntriesByType) {
+                    var entries = window.performance.getEntriesByType('resource');
+                    var recent = entries.slice(-40);
+                    recent.forEach(function(ent) {
+                        if (ent && ent.name && window.__avengerClassifyUrl && window.__avengerReportStream) {
+                            var m = window.__avengerClassifyUrl(ent.name);
+                            if (m) window.__avengerReportStream(m.url, m.quality, m.format, document.title, 0, 0);
+                        }
+                    });
                 }
             } catch (e) {}
 
@@ -541,12 +601,13 @@ private enum AvengerVideoSniffer {
 
             videos.forEach(function(v) {
                 try {
+                    var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
                     var sources = [];
                     if (v.currentSrc) sources.push({ src: v.currentSrc, label: v.videoHeight ? (v.videoHeight + 'p') : '' });
                     if (v.src) sources.push({ src: v.src, label: v.videoHeight ? (v.videoHeight + 'p') : '' });
                     v.querySelectorAll('source').forEach(function(s) {
                         if (s.src) {
-                            var lbl = s.getAttribute('label') || s.getAttribute('size') || s.getAttribute('data-res') || '';
+                            var lbl = s.getAttribute('label') || s.getAttribute('size') || s.getAttribute('data-res') || s.getAttribute('title') || '';
                             sources.push({ src: s.src, label: lbl });
                         }
                     });
@@ -555,7 +616,7 @@ private enum AvengerVideoSniffer {
                             var cls = window.__avengerClassifyUrl ? window.__avengerClassifyUrl(item.src) : null;
                             var fmt = cls ? cls.format : (item.src.toLowerCase().indexOf('.m3u8') !== -1 ? 'HLS' : 'MP4');
                             var q = item.label || (cls ? cls.quality : 'Direct Video');
-                            window.__avengerReportStream(item.src, q, fmt, document.title, 0);
+                            window.__avengerReportStream(item.src, q, fmt, document.title, 0, dur);
                         }
                     });
 
@@ -571,40 +632,52 @@ private enum AvengerVideoSniffer {
             });
 
             if (window.top === window) {
-                updateFloatingButton(primaryVideo);
+                updateFloatingControls(primaryVideo);
             }
         }
 
-        function ensureButton() {
-            var btn = document.getElementById(btnId);
-            if (btn) return btn;
-            btn = document.createElement('button');
-            btn.id = btnId;
-            btn.type = 'button';
-            btn.innerHTML = '<span style="font-size:14px;font-weight:800;margin-right:5px;">&#8595;</span>Download';
-            btn.style.cssText = [
+        window.__avengerResetAndRescan = function() {
+            if (window.__avengerClearSeen) window.__avengerClearSeen();
+            scanDOM();
+        };
+
+        function ensureControls() {
+            var wrap = document.getElementById(wrapId);
+            if (wrap) return wrap;
+
+            wrap = document.createElement('div');
+            wrap.id = wrapId;
+            wrap.style.cssText = [
                 'position:fixed',
                 'z-index:2147483647',
                 'display:none',
+                'align-items:center',
+                'gap:6px',
+                'user-select:none'
+            ].join(';');
+
+            var dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.innerHTML = '<span style="font-size:14px;font-weight:800;margin-right:5px;">&#8595;</span>Download';
+            dlBtn.style.cssText = [
+                'display:inline-flex',
                 'align-items:center',
                 'justify-content:center',
                 'padding:6px 13px',
                 'border-radius:999px',
                 'border:1px solid rgba(255,255,255,0.45)',
-                'background:rgba(15,23,42,0.78)',
+                'background:rgba(15,23,42,0.82)',
                 'backdrop-filter:blur(10px)',
                 '-webkit-backdrop-filter:blur(10px)',
                 'color:#ffffff',
                 'font-family:-apple-system,BlinkMacSystemFont,sans-serif',
                 'font-size:13px',
                 'font-weight:700',
-                'letter-spacing:0.2px',
                 'box-shadow:0 4px 16px rgba(0,0,0,0.45)',
                 'cursor:pointer',
-                'user-select:none',
                 '-webkit-tap-highlight-color:transparent'
             ].join(';');
-            btn.addEventListener('click', function(e) {
+            dlBtn.addEventListener('click', function(e) {
                 e.preventDefault();
                 e.stopPropagation();
                 scanDOM();
@@ -612,30 +685,71 @@ private enum AvengerVideoSniffer {
                     window.__avengerPostMsg({ type: 'openPicker', title: document.title || 'Video' });
                 }
             }, true);
-            (document.body || document.documentElement).appendChild(btn);
-            return btn;
+
+            var rfBtn = document.createElement('button');
+            rfBtn.id = refreshBtnId;
+            rfBtn.type = 'button';
+            rfBtn.title = 'Refresh active video (skip ad)';
+            rfBtn.innerHTML = '&#8635;';
+            rfBtn.style.cssText = [
+                'display:inline-flex',
+                'align-items:center',
+                'justify-content:center',
+                'width:32px',
+                'height:32px',
+                'border-radius:999px',
+                'border:1px solid rgba(255,255,255,0.45)',
+                'background:rgba(15,23,42,0.82)',
+                'backdrop-filter:blur(10px)',
+                '-webkit-backdrop-filter:blur(10px)',
+                'color:#ffffff',
+                'font-family:-apple-system,BlinkMacSystemFont,sans-serif',
+                'font-size:15px',
+                'font-weight:700',
+                'box-shadow:0 4px 16px rgba(0,0,0,0.45)',
+                'cursor:pointer',
+                '-webkit-tap-highlight-color:transparent'
+            ].join(';');
+            rfBtn.addEventListener('click', function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                rfBtn.innerHTML = '&#10003;';
+                if (window.__avengerPostMsg) {
+                    window.__avengerPostMsg({ type: 'clearStreams' });
+                }
+                setTimeout(function() {
+                    window.__avengerResetAndRescan();
+                    setTimeout(function() { rfBtn.innerHTML = '&#8635;'; }, 650);
+                }, 120);
+            }, true);
+
+            wrap.appendChild(dlBtn);
+            wrap.appendChild(rfBtn);
+            (document.body || document.documentElement).appendChild(wrap);
+            return wrap;
         }
 
-        function updateFloatingButton(video) {
-            var btn = ensureButton();
+        function updateFloatingControls(video) {
+            var wrap = ensureControls();
             if (!video) {
-                btn.style.display = 'none';
+                wrap.style.display = 'none';
                 return;
             }
             var rect = video.getBoundingClientRect();
-            var topPos = Math.max(8, rect.top - 36);
+            var topPos = Math.max(8, rect.top - 38);
             if (rect.top < 46) {
                 topPos = Math.max(8, rect.top + 10);
             }
             var rightPos = Math.max(10, window.innerWidth - rect.right + 10);
-            btn.style.top = topPos + 'px';
-            btn.style.right = rightPos + 'px';
-            btn.style.display = 'inline-flex';
+            wrap.style.top = topPos + 'px';
+            wrap.style.right = rightPos + 'px';
+            wrap.style.display = 'inline-flex';
         }
 
         setInterval(scanDOM, 1200);
         window.addEventListener('scroll', scanDOM, { passive: true });
         document.addEventListener('play', scanDOM, true);
+        document.addEventListener('loadedmetadata', scanDOM, true);
         scanDOM();
     })();
     """#
@@ -673,40 +787,447 @@ private enum AvengerDarkModeScript {
     """#
 }
 
-// MARK: - High-Speed Native Multi-Connection File Downloader
+// MARK: - Media Format Validation & MPEG-TS Cleaning Helpers
 
-private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadDelegate {
+private enum AvengerDetectedContainer {
+    case mp4
+    case mpegTS
+    case webm
+    case invalidHTML
+    case unknown
+}
+
+private enum AvengerMediaValidator {
+    /// Checks first bytes of a file/buffer to identify genuine media vs HTML error pages
+    static func inspect(data: Data) -> AvengerDetectedContainer {
+        guard data.count >= 12 else { return .unknown }
+        let bytes = [UInt8](data.prefix(512))
+
+        // Check for HTML / XML / JSON error text masquerading as video
+        if let ascii = String(bytes: bytes.prefix(128), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() {
+            if ascii.hasPrefix("<!doctype") || ascii.hasPrefix("<html") ||
+               ascii.hasPrefix("<?xml") || ascii.hasPrefix("{") ||
+               ascii.contains("<title>") || ascii.contains("<head>") {
+                return .invalidHTML
+            }
+        }
+
+        // ISO BMFF / MP4 / M4V / MOV (`ftyp`, `moov`, `mdat`, `styp` at bytes 4..7)
+        if bytes.count >= 8 {
+            let box = String(bytes: bytes[4..<8], encoding: .ascii)
+            if box == "ftyp" || box == "moov" || box == "mdat" || box == "styp" || box == "free" || box == "wide" {
+                return .mp4
+            }
+        }
+
+        // WebM / Matroska (`1A 45 DF A3`)
+        if bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3 {
+            return .webm
+        }
+
+        // MPEG-TS (`0x47` sync byte every 188 bytes)
+        if findTSSyncOffset(in: bytes) != nil {
+            return .mpegTS
+        }
+
+        return .unknown
+    }
+
+    static func inspectFile(at url: URL) -> AvengerDetectedContainer {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return .unknown }
+        defer { try? fh.close() }
+        let header = (try? fh.read(upToCount: 1024)) ?? Data()
+        return inspect(data: header)
+    }
+
+    /// Finds offset of valid 188-byte MPEG-TS packet sync cadence (even if server prepended fake PNG/GIF bytes)
+    static func findTSSyncOffset(in bytes: [UInt8]) -> Int? {
+        if bytes.count >= 377 {
+            let maxStart = min(256, bytes.count - 377)
+            for i in 0...maxStart {
+                if bytes[i] == 0x47 && bytes[i + 188] == 0x47 && bytes[i + 376] == 0x47 {
+                    return i
+                }
+            }
+        } else if bytes.count >= 189 {
+            let maxStart = min(64, bytes.count - 189)
+            for i in 0...maxStart {
+                if bytes[i] == 0x47 && bytes[i + 188] == 0x47 {
+                    return i
+                }
+            }
+        } else if bytes.first == 0x47 {
+            return 0
+        }
+        return nil
+    }
+
+    /// Strips fake image/garbage header bytes prepended before MPEG-TS sync byte by some movie hosts
+    static func cleanSegmentData(_ data: Data) -> Data {
+        guard data.count >= 377 else { return data }
+        let head = [UInt8](data.prefix(640))
+        // Keep fMP4 segments untouched
+        if head.count >= 8 {
+            let box = String(bytes: head[4..<8], encoding: .ascii)
+            if box == "ftyp" || box == "styp" || box == "moof" || box == "sidx" {
+                return data
+            }
+        }
+        if let offset = findTSSyncOffset(in: head), offset > 0 {
+            return data.subdata(in: offset..<data.count)
+        }
+        return data
+    }
+
+    static func isDisallowedContentType(_ mime: String?) -> Bool {
+        guard let lower = mime?.lowercased(), !lower.isEmpty else { return false }
+        return lower.contains("text/html") ||
+               lower.contains("application/xhtml") ||
+               lower.contains("application/json") ||
+               lower.contains("text/javascript") ||
+               lower.contains("application/javascript") ||
+               lower.contains("text/css")
+    }
+}
+
+// MARK: - Localhost HTTP HLS Server (Makes Downloaded .ts Videos Play Natively in AVPlayer!)
+
+private final class AvengerLocalTSServer {
+    private let queue = DispatchQueue(label: "avenger.local.ts.server")
+    private var listener: NWListener?
+    private var fileURL: URL?
+    private var fileSize: Int64 = 0
+
+    func start(for fileURL: URL) -> URL? {
+        stop()
+        self.fileURL = fileURL
+        self.fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
+        guard fileSize > 0 else { return nil }
+
+        guard let newListener = try? NWListener(using: .tcp, on: .any) else { return nil }
+        self.listener = newListener
+
+        let sem = DispatchSemaphore(value: 0)
+        var readyPort: UInt16?
+
+        newListener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                readyPort = newListener.port?.rawValue
+                sem.signal()
+            case .failed, .cancelled:
+                sem.signal()
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+
+        newListener.start(queue: queue)
+        _ = sem.wait(timeout: .now() + 1.5)
+
+        guard let port = readyPort else {
+            stop()
+            return nil
+        }
+        return URL(string: "http://127.0.0.1:\(port)/playlist.m3u8")
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, error in
+            guard let self = self, error == nil, let data = data,
+                  let reqText = String(data: data, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+
+            let lines = reqText.components(separatedBy: "\r\n")
+            let firstLine = lines.first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+
+            if path.contains("playlist.m3u8") {
+                self.sendPlaylist(on: conn)
+            } else if path.contains("stream.ts") {
+                let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })
+                self.sendVideoFile(on: conn, rangeHeader: rangeHeader)
+            } else {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+    }
+
+    private func sendPlaylist(on conn: NWConnection) {
+        let m3u8 = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:14400
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXTINF:14400.0,
+        stream.ts
+        #EXT-X-ENDLIST
+        """
+        let body = Data(m3u8.utf8)
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(headers.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    private func sendVideoFile(on conn: NWConnection, rangeHeader: String?) {
+        guard let url = fileURL, let handle = try? FileHandle(forReadingFrom: url) else {
+            conn.cancel()
+            return
+        }
+
+        var startOffset: Int64 = 0
+        var endOffset: Int64 = max(0, fileSize - 1)
+        var isPartial = false
+
+        if let rangeHeader = rangeHeader,
+           let eqIdx = rangeHeader.firstIndex(of: "=") {
+            let spec = rangeHeader[rangeHeader.index(after: eqIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+            if bounds.count == 2 {
+                if let s = Int64(bounds[0]) {
+                    startOffset = min(s, max(0, fileSize - 1))
+                    isPartial = true
+                }
+                if let e = Int64(bounds[1]) {
+                    endOffset = min(e, max(0, fileSize - 1))
+                }
+            }
+        }
+
+        let length = max(0, endOffset - startOffset + 1)
+        let headerStr: String
+        if isPartial {
+            headerStr = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp2t\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(startOffset)-\(endOffset)/\(fileSize)\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n"
+        } else {
+            headerStr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nAccept-Ranges: bytes\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n"
+        }
+
+        do {
+            try handle.seek(toOffset: UInt64(startOffset))
+        } catch {
+            try? handle.close()
+            conn.cancel()
+            return
+        }
+
+        conn.send(content: Data(headerStr.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? handle.close()
+                conn.cancel()
+                return
+            }
+            self?.streamChunk(handle: handle, remaining: length, on: conn)
+        })
+    }
+
+    private func streamChunk(handle: FileHandle, remaining: Int64, on conn: NWConnection) {
+        if remaining <= 0 {
+            try? handle.close()
+            conn.cancel()
+            return
+        }
+        let chunkSize = Int(min(remaining, 262_144)) // 256 KB streaming chunks
+        guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+            try? handle.close()
+            conn.cancel()
+            return
+        }
+        let nextRemaining = remaining - Int64(chunk.count)
+        conn.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil || nextRemaining <= 0 {
+                try? handle.close()
+                conn.cancel()
+            } else {
+                self?.streamChunk(handle: handle, remaining: nextRemaining, on: conn)
+            }
+        })
+    }
+}
+
+// MARK: - Download Error Classification
+
+private enum AvengerDownloadError: LocalizedError {
+    case httpStatus(Int)
+    case invalidMediaResponse(String)
+    case invalidPlaylist(String)
+    case encryptedStream
+    case noSegments
+
+    var errorDescription: String? {
+        switch self {
+        case .httpStatus(let code):
+            if code == 410 {
+                return "Server returned HTTP 410 (Video link expired or blocked). Tap Refresh Link to grab a new link."
+            } else if code == 403 {
+                return "Server returned HTTP 403 (Access blocked). Tap Refresh Link or Resume."
+            }
+            return "Server returned HTTP \(code)"
+        case .invalidMediaResponse(let msg):
+            return msg
+        case .invalidPlaylist(let msg):
+            return msg
+        case .encryptedStream:
+            return "This stream is DRM/AES encrypted and cannot be downloaded directly."
+        case .noSegments:
+            return "No downloadable video segments found in this stream."
+        }
+    }
+
+    var isServerBlockOrExpired: Bool {
+        switch self {
+        case .httpStatus(let code):
+            return code == 403 || code == 410 || code == 429 || code == 503 || code == 401
+        case .invalidMediaResponse:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+private func avengerIsRecoverableNetworkError(_ error: Error) -> Bool {
+    let nsErr = error as NSError
+    if nsErr.domain == NSURLErrorDomain {
+        switch nsErr.code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorTimedOut,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorCannotFindHost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorDataNotAllowed,
+             NSURLErrorInternationalRoamingOff,
+             NSURLErrorCallIsActive,
+             NSURLErrorSecureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+    return false
+}
+
+// MARK: - Anti-Block Bypass Header Profiles
+
+private struct AvengerBypassProfile {
+    let name: String
+    let userAgent: String
+    let refererMode: RefererMode
+    let includeOrigin: Bool
+    let includeSecFetch: Bool
+    let includeCookies: Bool
+
+    enum RefererMode {
+        case fullPage
+        case rootDomain
+        case none
+    }
+
+    static func profiles(primaryUA: String) -> [AvengerBypassProfile] {
+        [
+            AvengerBypassProfile(
+                name: "Browser Direct",
+                userAgent: primaryUA,
+                refererMode: .fullPage,
+                includeOrigin: true,
+                includeSecFetch: true,
+                includeCookies: true
+            ),
+            AvengerBypassProfile(
+                name: "Origin Bypass",
+                userAgent: primaryUA,
+                refererMode: .rootDomain,
+                includeOrigin: false,
+                includeSecFetch: false,
+                includeCookies: true
+            ),
+            AvengerBypassProfile(
+                name: "Mobile UA Bypass",
+                userAgent: AvengerDesktopSpoof.mobileSafariUserAgent,
+                refererMode: .rootDomain,
+                includeOrigin: false,
+                includeSecFetch: false,
+                includeCookies: true
+            ),
+            AvengerBypassProfile(
+                name: "Clean Direct Bypass",
+                userAgent: AvengerDesktopSpoof.desktopPCUserAgent,
+                refererMode: .none,
+                includeOrigin: false,
+                includeSecFetch: false,
+                includeCookies: false
+            )
+        ]
+    }
+}
+
+// MARK: - Persistent Resumable Streaming Downloader (Validates Real Video + Byte-Exact Resume)
+
+private final class AvengerStreamingDownloader: NSObject, URLSessionDataDelegate {
     private let lock = NSLock()
-    private var bytesByTask: [Int: Int64] = [:]
-    private var completedTempFiles: [Int: URL] = [:]
-    private var taskOrderMap: [Int: Int] = [:]
+    private var partialFileURL: URL?
+    private var fileHandle: FileHandle?
+    private var existingOffset: Int64 = 0
+    private var writtenBytes: Int64 = 0
     private var totalExpected: Int64 = 0
-    private var remainingCount: Int = 0
-    private var finished = false
+    private var customError: Error?
+    private var validatedInitialBytes = false
     private var lastUpdateTime = Date()
     private var lastReportedBytes: Int64 = 0
+    private var didFinish = false
 
     private var onProgress: ((Int64, Int64, Double) -> Void)?
-    private var continuation: CheckedContinuation<[URL], Error>?
+    private var continuation: CheckedContinuation<Void, Error>?
     private var session: URLSession?
-    private var workDir: URL?
 
-    func downloadParallel(requests: [URLRequest],
-                          totalSize: Int64,
-                          tempDir: URL,
-                          onProgress: @escaping (Int64, Int64, Double) -> Void) async throws -> [URL] {
-        self.totalExpected = totalSize
-        self.remainingCount = requests.count
+    func stream(request baseRequest: URLRequest,
+                to partialURL: URL,
+                onProgress: @escaping (Int64, Int64, Double) -> Void) async throws {
+        self.partialFileURL = partialURL
         self.onProgress = onProgress
-        self.workDir = tempDir
+        self.didFinish = false
+        self.customError = nil
+
+        let currentSize = (try? FileManager.default.attributesOfItem(atPath: partialURL.path)[.size] as? Int64) ?? 0
+        self.existingOffset = currentSize
+        self.writtenBytes = currentSize
+        self.lastReportedBytes = currentSize
+        self.validatedInitialBytes = currentSize > 0
         self.lastUpdateTime = Date()
-        self.lastReportedBytes = 0
+
+        var request = baseRequest
+        if currentSize > 0 {
+            request.setValue("bytes=\(currentSize)-", forHTTPHeaderField: "Range")
+        }
 
         let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = max(12, requests.count)
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 3600
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
 
         let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         self.session = urlSession
@@ -717,10 +1238,220 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
                 self.continuation = cont
                 self.lock.unlock()
 
-                for (index, req) in requests.enumerated() {
+                let task = urlSession.dataTask(with: request)
+                task.resume()
+            }
+        } onCancel: {
+            urlSession.invalidateAndCancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.allow)
+            return
+        }
+
+        let status = http.statusCode
+
+        // Reject HTML / JSON / script block pages pretending to be HTTP 200 video!
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? response.mimeType
+        if AvengerMediaValidator.isDisallowedContentType(contentType) {
+            lock.lock()
+            customError = AvengerDownloadError.invalidMediaResponse("Server sent webpage (\(contentType ?? "HTML")) instead of video — rotating bypass.")
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        if status == 416 {
+            lock.lock()
+            let doneAlready = existingOffset > 0
+            lock.unlock()
+            if doneAlready {
+                completionHandler(.cancel)
+                finish(error: nil)
+                return
+            }
+        }
+
+        guard (200...299).contains(status) else {
+            lock.lock()
+            customError = AvengerDownloadError.httpStatus(status)
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let fileURL = partialFileURL else {
+            completionHandler(.cancel)
+            return
+        }
+
+        do {
+            if status == 206 && existingOffset > 0 {
+                if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                   let totalStr = rangeHeader.split(separator: "/").last,
+                   let parsedTotal = Int64(totalStr) {
+                    totalExpected = parsedTotal
+                } else if http.expectedContentLength > 0 {
+                    totalExpected = existingOffset + http.expectedContentLength
+                }
+
+                if !FileManager.default.fileExists(atPath: fileURL.path) {
+                    FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+                }
+                let fh = try FileHandle(forWritingTo: fileURL)
+                try fh.seekToEnd()
+                fileHandle = fh
+            } else {
+                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+                let fh = try FileHandle(forWritingTo: fileURL)
+                fileHandle = fh
+                existingOffset = 0
+                writtenBytes = 0
+                lastReportedBytes = 0
+                validatedInitialBytes = false
+                totalExpected = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+            }
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+
+        if !validatedInitialBytes {
+            validatedInitialBytes = true
+            if AvengerMediaValidator.inspect(data: data) == .invalidHTML {
+                customError = AvengerDownloadError.invalidMediaResponse("Server blocked download with HTML page.")
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+        }
+
+        do {
+            try fileHandle?.write(contentsOf: data)
+        } catch {
+            lock.unlock()
+            dataTask.cancel()
+            finish(error: error)
+            return
+        }
+
+        writtenBytes += Int64(data.count)
+        let now = Date()
+        let dt = now.timeIntervalSince(lastUpdateTime)
+        var shouldEmit = false
+        var speed: Double = 0
+        if dt >= 0.25 {
+            speed = Double(max(0, writtenBytes - lastReportedBytes)) / dt
+            lastUpdateTime = now
+            lastReportedBytes = writtenBytes
+            shouldEmit = true
+        }
+        let current = writtenBytes
+        let expected = totalExpected
+        let cb = onProgress
+        lock.unlock()
+
+        if shouldEmit {
+            cb?(current, expected, speed)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let capturedCustom = customError
+        lock.unlock()
+
+        if let err = capturedCustom {
+            finish(error: err)
+        } else {
+            finish(error: error)
+        }
+    }
+
+    private func finish(error: Error?) {
+        lock.lock()
+        if didFinish {
+            lock.unlock()
+            return
+        }
+        didFinish = true
+        try? fileHandle?.close()
+        fileHandle = nil
+        let cont = continuation
+        continuation = nil
+        let activeSession = session
+        session = nil
+        lock.unlock()
+
+        activeSession?.finishTasksAndInvalidate()
+        if let err = error {
+            cont?.resume(throwing: err)
+        } else {
+            cont?.resume(returning: ())
+        }
+    }
+}
+
+// MARK: - Optional 4-Connection Turbo Downloader (Auto-Falls Back to Stealth on Block)
+
+private final class AvengerTurboChunkDownloader: NSObject, URLSessionDownloadDelegate {
+    private let lock = NSLock()
+    private var bytesByTask: [Int: Int64] = [:]
+    private var completedFiles: [Int: URL] = [:]
+    private var taskOrder: [Int: Int] = [:]
+    private var totalExpected: Int64 = 0
+    private var remaining = 0
+    private var finished = false
+    private var lastUpdate = Date()
+    private var lastBytes: Int64 = 0
+
+    private var onProgress: ((Int64, Int64, Double) -> Void)?
+    private var continuation: CheckedContinuation<[URL], Error>?
+    private var session: URLSession?
+    private var tempDir: URL?
+
+    func downloadChunks(requests: [URLRequest],
+                        totalSize: Int64,
+                        tempDir: URL,
+                        onProgress: @escaping (Int64, Int64, Double) -> Void) async throws -> [URL] {
+        self.totalExpected = totalSize
+        self.remaining = requests.count
+        self.onProgress = onProgress
+        self.tempDir = tempDir
+        self.lastUpdate = Date()
+        self.lastBytes = 0
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = max(6, requests.count)
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 3600
+
+        let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        self.session = urlSession
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                self.lock.lock()
+                self.continuation = cont
+                self.lock.unlock()
+
+                for (idx, req) in requests.enumerated() {
                     let task = urlSession.downloadTask(with: req)
                     self.lock.lock()
-                    self.taskOrderMap[task.taskIdentifier] = index
+                    self.taskOrder[task.taskIdentifier] = idx
                     self.bytesByTask[task.taskIdentifier] = 0
                     self.lock.unlock()
                     task.resume()
@@ -739,43 +1470,41 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
         lock.lock()
         bytesByTask[downloadTask.taskIdentifier] = totalBytesWritten
         let sum = bytesByTask.values.reduce(0, +)
-        if totalExpected <= 0 && totalBytesExpectedToWrite > 0 {
-            totalExpected = totalBytesExpectedToWrite
-        }
         let now = Date()
-        let dt = now.timeIntervalSince(lastUpdateTime)
+        let dt = now.timeIntervalSince(lastUpdate)
+        var shouldEmit = false
         var speed: Double = 0
-        var shouldReport = false
         if dt >= 0.25 {
-            speed = Double(max(0, sum - lastReportedBytes)) / dt
-            lastUpdateTime = now
-            lastReportedBytes = sum
-            shouldReport = true
+            speed = Double(max(0, sum - lastBytes)) / dt
+            lastUpdate = now
+            lastBytes = sum
+            shouldEmit = true
         }
         let expected = totalExpected
         let cb = onProgress
         lock.unlock()
 
-        if shouldReport {
-            cb?(sum, expected, speed)
-        }
+        if shouldEmit { cb?(sum, expected, speed) }
     }
 
-    func urlSession(_ session: URLSession,
-                    downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            failAll(NSError(domain: "AvengerDownload", code: http.statusCode,
-                            userInfo: [NSLocalizedDescriptionKey: "Server returned HTTP \(http.statusCode)"]))
-            return
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse {
+            if !(200...299).contains(http.statusCode) {
+                failAll(AvengerDownloadError.httpStatus(http.statusCode))
+                return
+            }
+            if AvengerMediaValidator.isDisallowedContentType(http.value(forHTTPHeaderField: "Content-Type")) {
+                failAll(AvengerDownloadError.invalidMediaResponse("Server sent HTML instead of video chunk."))
+                return
+            }
         }
 
         lock.lock()
-        let idx = taskOrderMap[downloadTask.taskIdentifier] ?? 0
-        let dir = workDir ?? FileManager.default.temporaryDirectory
+        let idx = taskOrder[downloadTask.taskIdentifier] ?? 0
+        let dir = tempDir ?? FileManager.default.temporaryDirectory
         lock.unlock()
 
-        let dest = dir.appendingPathComponent("part_\(idx)_\(UUID().uuidString).tmp")
+        let dest = dir.appendingPathComponent("chunk_\(idx)_\(UUID().uuidString).tmp")
         do {
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.moveItem(at: location, to: dest)
@@ -785,14 +1514,13 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
         }
 
         lock.lock()
-        completedTempFiles[idx] = dest
-        remainingCount -= 1
-        let isDone = (remainingCount == 0 && !finished)
-        var orderedURLs: [URL] = []
+        completedFiles[idx] = dest
+        remaining -= 1
+        let isDone = (remaining == 0 && !finished)
+        var ordered: [URL] = []
         if isDone {
             finished = true
-            let keys = completedTempFiles.keys.sorted()
-            orderedURLs = keys.compactMap { completedTempFiles[$0] }
+            ordered = completedFiles.keys.sorted().compactMap { completedFiles[$0] }
         }
         let cont = isDone ? continuation : nil
         if isDone { continuation = nil }
@@ -800,13 +1528,12 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
 
         if isDone {
             session.finishTasksAndInvalidate()
-            cont?.resume(returning: orderedURLs)
+            cont?.resume(returning: ordered)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error = error else { return }
-        failAll(error)
+        if let error = error { failAll(error) }
     }
 
     private func failAll(_ error: Error) {
@@ -819,6 +1546,7 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
         let cont = continuation
         continuation = nil
         let activeSession = session
+        session = nil
         lock.unlock()
 
         activeSession?.invalidateAndCancel()
@@ -826,16 +1554,21 @@ private final class AvengerParallelFileDownloader: NSObject, URLSessionDownloadD
     }
 }
 
-// MARK: - Download Manager (Multi-Connection MP4 + Parallel HLS + Files Export)
+// MARK: - Download Manager (Resumable, Network-Aware Auto-Resume, Media Validation & Anti-Block Bypass)
 
 final class AvengerDownloadManager: ObservableObject {
     @Published var items: [AvengerDownloadTaskItem] = [] {
         didSet { saveItems() }
     }
     @Published var promptSaveItem: AvengerDownloadTaskItem?
+    @Published var isNetworkOnline: Bool = true
+    @Published var turboModeEnabled: Bool = false
 
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
-    private let storageKey = "avenger_downloads_v1"
+    private let storageKey = "avenger_downloads_v2"
+    private let pathMonitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "avenger.download.netmonitor")
+    private var primaryUserAgent: String = AvengerDesktopSpoof.desktopPCUserAgent
 
     var downloadsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -846,27 +1579,75 @@ final class AvengerDownloadManager: ObservableObject {
         return dir
     }
 
+    var partialsDirectory: URL {
+        let dir = downloadsDirectory.appendingPathComponent("Partials", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
     var activeCount: Int {
-        items.filter { $0.status == .downloading || $0.status == .merging }.count
+        items.filter { $0.status == .downloading || $0.status == .merging || $0.status == .waitingForNetwork }.count
     }
 
     init() {
         loadItems()
+        startNetworkMonitor()
+    }
+
+    deinit {
+        pathMonitor.cancel()
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let online = (path.status == .satisfied)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let wasOffline = !self.isNetworkOnline
+                self.isNetworkOnline = online
+                if online && (wasOffline || self.items.contains(where: { $0.status == .waitingForNetwork })) {
+                    self.autoResumeWaitingDownloads()
+                }
+            }
+        }
+        pathMonitor.start(queue: monitorQueue)
     }
 
     func fileURL(for item: AvengerDownloadTaskItem) -> URL {
         downloadsDirectory.appendingPathComponent(item.localFileName)
     }
 
-    // MARK: Resolve Available Resolutions (Including HLS Master Playlist Parsing)
+    private func partialFileURL(for itemID: UUID) -> URL {
+        partialsDirectory.appendingPathComponent("\(itemID.uuidString).part")
+    }
+
+    private func hlsCacheDirectory(for itemID: UUID) -> URL {
+        let dir = partialsDirectory.appendingPathComponent("HLS_\(itemID.uuidString)", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    // MARK: Resolve Available Resolutions (Prioritizes Real Non-Ad Videos First)
     func resolveOptions(from detected: [AvengerDetectedVideo], webView: WKWebView) async -> [AvengerDetectedVideo] {
         var resolved: [AvengerDetectedVideo] = []
         var seenURLs = Set<String>()
         let ua = await MainActor.run { webView.customUserAgent ?? AvengerDesktopSpoof.desktopPCUserAgent }
+        self.primaryUserAgent = ua
 
         for item in detected {
             if item.format == "HLS", let masterURL = URL(string: item.url) {
-                let variants = await parseHLSVariants(masterURL: masterURL, baseTitle: item.title, referer: item.referer, ua: ua, webView: webView)
+                let variants = await parseHLSVariants(
+                    masterURL: masterURL,
+                    baseTitle: item.title,
+                    referer: item.referer,
+                    ua: ua,
+                    duration: item.durationSeconds,
+                    isLikelyAd: item.isLikelyAd
+                )
                 if !variants.isEmpty {
                     for v in variants where !seenURLs.contains(v.url) {
                         seenURLs.insert(v.url)
@@ -881,17 +1662,21 @@ final class AvengerDownloadManager: ObservableObject {
             }
         }
 
-        return resolved.sorted { $0.sortScore > $1.sortScore }
+        // Put real (non-ad) videos first, then longer duration / higher resolution
+        return resolved.sorted { a, b in
+            if a.isLikelyAd != b.isLikelyAd { return !a.isLikelyAd }
+            if a.sortScore != b.sortScore { return a.sortScore > b.sortScore }
+            return a.durationSeconds > b.durationSeconds
+        }
     }
 
     private func parseHLSVariants(masterURL: URL,
                                   baseTitle: String,
                                   referer: String,
                                   ua: String,
-                                  webView: WKWebView) async -> [AvengerDetectedVideo] {
-        let req = await authorizedRequest(for: masterURL, referer: referer, ua: ua, webView: webView)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                                  duration: Double,
+                                  isLikelyAd: Bool) async -> [AvengerDetectedVideo] {
+        guard let (data, _) = try? await fetchWithBypassProfiles(url: masterURL, referer: referer, primaryUA: ua),
               let text = String(data: data, encoding: .utf8),
               text.contains("#EXT-X-STREAM-INF") else {
             return []
@@ -915,7 +1700,9 @@ final class AvengerDownloadManager: ObservableObject {
                             format: "HLS",
                             referer: referer,
                             sortScore: score,
-                            estimatedBytes: nil
+                            estimatedBytes: nil,
+                            durationSeconds: duration,
+                            isLikelyAd: isLikelyAd
                         )
                     )
                 }
@@ -952,9 +1739,10 @@ final class AvengerDownloadManager: ObservableObject {
         return ("HLS Stream", 500)
     }
 
-    // MARK: Start High-Speed Download
+    // MARK: Start, Pause, Resume, Auto-Resume, Cancel, Delete
+
     func startDownload(option: AvengerDetectedVideo, webView: WKWebView) {
-        guard let url = URL(string: option.url) else { return }
+        primaryUserAgent = webView.customUserAgent ?? AvengerDesktopSpoof.desktopPCUserAgent
 
         let safeBase = sanitizeFileName(option.title)
         let ext = option.format == "WEBM" ? "webm" : "mp4"
@@ -964,49 +1752,113 @@ final class AvengerDownloadManager: ObservableObject {
             title: option.title.isEmpty ? "Video" : option.title,
             qualityLabel: option.qualityLabel,
             sourceURL: option.url,
+            refererURL: option.referer,
+            format: option.format,
             localFileName: fileName,
             status: .downloading,
             progress: 0.0,
             downloadedBytes: 0,
             totalBytes: option.estimatedBytes ?? 0,
             speedBytesPerSec: 0,
-            errorMessage: nil
+            statusNote: "Connecting...",
+            errorMessage: nil,
+            useTurboMode: turboModeEnabled
         )
 
         items.insert(taskItem, at: 0)
-        let itemID = taskItem.id
+        launchDownloadJob(for: taskItem.id)
+    }
+
+    func pauseDownload(_ id: UUID) {
+        activeTasks[id]?.cancel()
+        activeTasks.removeValue(forKey: id)
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            items[idx].status = .paused
+            items[idx].speedBytesPerSec = 0
+            items[idx].statusNote = "Paused — tap Resume to continue"
+        }
+    }
+
+    func resumeDownload(_ id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        guard activeTasks[id] == nil else { return }
+        items[idx].status = .downloading
+        items[idx].errorMessage = nil
+        items[idx].statusNote = "Resuming..."
+        launchDownloadJob(for: id)
+    }
+
+    func autoResumeWaitingDownloads() {
+        let waitingIDs = items.filter { $0.status == .waitingForNetwork }.map { $0.id }
+        for id in waitingIDs {
+            resumeDownload(id)
+        }
+    }
+
+    func cancelDownload(_ id: UUID) {
+        activeTasks[id]?.cancel()
+        activeTasks.removeValue(forKey: id)
+        cleanupPartials(for: id)
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            items[idx].status = .cancelled
+            items[idx].speedBytesPerSec = 0
+            items[idx].statusNote = nil
+        }
+    }
+
+    func deleteDownload(_ item: AvengerDownloadTaskItem) {
+        activeTasks[item.id]?.cancel()
+        activeTasks.removeValue(forKey: item.id)
+        cleanupPartials(for: item.id)
+        try? FileManager.default.removeItem(at: fileURL(for: item))
+        items.removeAll { $0.id == item.id }
+    }
+
+    private func cleanupPartials(for id: UUID) {
+        try? FileManager.default.removeItem(at: partialFileURL(for: id))
+        let hlsDir = partialsDirectory.appendingPathComponent("HLS_\(id.uuidString)", isDirectory: true)
+        try? FileManager.default.removeItem(at: hlsDir)
+    }
+
+    // MARK: Core Resilient Download Orchestrator
+    private func launchDownloadJob(for itemID: UUID) {
+        guard let snapshotItem = items.first(where: { $0.id == itemID }),
+              let url = URL(string: snapshotItem.sourceURL) else { return }
 
         let job = Task { [weak self] in
             guard let self = self else { return }
-            let ua = await MainActor.run { webView.customUserAgent ?? AvengerDesktopSpoof.desktopPCUserAgent }
-            let destURL = self.downloadsDirectory.appendingPathComponent(fileName)
+            let initialDestURL = self.downloadsDirectory.appendingPathComponent(snapshotItem.localFileName)
 
             do {
-                if option.format == "HLS" || option.url.lowercased().contains(".m3u8") {
-                    try await self.downloadHLSStream(
+                if snapshotItem.format == "HLS" || snapshotItem.sourceURL.lowercased().contains(".m3u8") {
+                    try await self.downloadResumableHLS(
                         playlistURL: url,
-                        referer: option.referer,
-                        ua: ua,
-                        webView: webView,
-                        destinationURL: destURL,
+                        referer: snapshotItem.refererURL,
+                        destinationURL: initialDestURL,
                         itemID: itemID
                     )
                 } else {
-                    try await self.downloadDirectMultiConnection(
+                    try await self.downloadResumableDirect(
                         sourceURL: url,
-                        referer: option.referer,
-                        ua: ua,
-                        webView: webView,
-                        destinationURL: destURL,
+                        referer: snapshotItem.refererURL,
+                        useTurbo: snapshotItem.useTurboMode,
+                        destinationURL: initialDestURL,
                         itemID: itemID
                     )
                 }
 
-                let finalSize = (try? FileManager.default.attributesOfItem(atPath: destURL.path)[.size] as? Int64) ?? 0
+                // Validate real media container & fix extension (.ts vs .mp4) so AVPlayer never shows crossed-out play!
+                let finalURL = try self.validateAndFinalizeFile(at: initialDestURL)
+                let finalFileName = finalURL.lastPathComponent
+                let finalSize = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? Int64) ?? 0
+
                 await MainActor.run {
                     if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                        self.items[idx].localFileName = finalFileName
                         self.items[idx].status = .completed
                         self.items[idx].progress = 1.0
+                        self.items[idx].statusNote = nil
+                        self.items[idx].errorMessage = nil
                         if finalSize > 0 {
                             self.items[idx].downloadedBytes = finalSize
                             self.items[idx].totalBytes = finalSize
@@ -1017,21 +1869,31 @@ final class AvengerDownloadManager: ObservableObject {
                     self.activeTasks.removeValue(forKey: itemID)
                 }
             } catch is CancellationError {
-                try? FileManager.default.removeItem(at: destURL)
                 await MainActor.run {
-                    if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
-                        self.items[idx].status = .cancelled
+                    if let idx = self.items.firstIndex(where: { $0.id == itemID }),
+                       self.items[idx].status == .downloading {
+                        self.items[idx].status = .paused
                         self.items[idx].speedBytesPerSec = 0
                     }
                     self.activeTasks.removeValue(forKey: itemID)
                 }
             } catch {
-                try? FileManager.default.removeItem(at: destURL)
                 await MainActor.run {
                     if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
-                        self.items[idx].status = .failed
                         self.items[idx].speedBytesPerSec = 0
-                        self.items[idx].errorMessage = error.localizedDescription
+                        if avengerIsRecoverableNetworkError(error) {
+                            self.items[idx].status = .waitingForNetwork
+                            self.items[idx].statusNote = "Connection lost — waiting for network to auto-resume"
+                            self.items[idx].errorMessage = error.localizedDescription
+                        } else if let dlErr = error as? AvengerDownloadError, dlErr.isServerBlockOrExpired {
+                            self.items[idx].status = .paused
+                            self.items[idx].statusNote = "Server blocked or link expired"
+                            self.items[idx].errorMessage = dlErr.localizedDescription
+                        } else {
+                            self.items[idx].status = .failed
+                            self.items[idx].statusNote = nil
+                            self.items[idx].errorMessage = error.localizedDescription
+                        }
                     }
                     self.activeTasks.removeValue(forKey: itemID)
                 }
@@ -1041,84 +1903,162 @@ final class AvengerDownloadManager: ObservableObject {
         activeTasks[itemID] = job
     }
 
-    func cancelDownload(_ id: UUID) {
-        activeTasks[id]?.cancel()
-        activeTasks.removeValue(forKey: id)
-        if let idx = items.firstIndex(where: { $0.id == id }) {
-            items[idx].status = .cancelled
-            items[idx].speedBytesPerSec = 0
+    /// Ensures the finished file is real video (not HTML) and uses `.ts` for MPEG-TS streams so playback works properly
+    private func validateAndFinalizeFile(at url: URL) throws -> URL {
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        if size < 4096 {
+            try? FileManager.default.removeItem(at: url)
+            throw AvengerDownloadError.invalidMediaResponse("Downloaded file was empty or blocked (\(size) bytes). Tap Refresh Link.")
+        }
+
+        let container = AvengerMediaValidator.inspectFile(at: url)
+        switch container {
+        case .invalidHTML:
+            try? FileManager.default.removeItem(at: url)
+            throw AvengerDownloadError.invalidMediaResponse("Server sent an HTML page instead of video. Tap Refresh Link and play the video first.")
+        case .mpegTS:
+            if url.pathExtension.lowercased() != "ts" {
+                let tsURL = url.deletingPathExtension().appendingPathExtension("ts")
+                try? FileManager.default.removeItem(at: tsURL)
+                try FileManager.default.moveItem(at: url, to: tsURL)
+                return tsURL
+            }
+            return url
+        case .webm:
+            if url.pathExtension.lowercased() != "webm" {
+                let webmURL = url.deletingPathExtension().appendingPathExtension("webm")
+                try? FileManager.default.removeItem(at: webmURL)
+                try FileManager.default.moveItem(at: url, to: webmURL)
+                return webmURL
+            }
+            return url
+        case .mp4, .unknown:
+            return url
         }
     }
 
-    func deleteDownload(_ item: AvengerDownloadTaskItem) {
-        activeTasks[item.id]?.cancel()
-        activeTasks.removeValue(forKey: item.id)
-        try? FileManager.default.removeItem(at: fileURL(for: item))
-        items.removeAll { $0.id == item.id }
-    }
+    // MARK: Resumable Direct Video Download (With Bypass Rotation + Auto-Retry + Optional Turbo 4x)
+    private func downloadResumableDirect(sourceURL: URL,
+                                         referer: String,
+                                         useTurbo: Bool,
+                                         destinationURL: URL,
+                                         itemID: UUID) async throws {
+        let partialURL = partialFileURL(for: itemID)
+        let profiles = AvengerBypassProfile.profiles(primaryUA: primaryUserAgent)
 
-    // MARK: 8-Connection Segmented Direct Download
-    private func downloadDirectMultiConnection(sourceURL: URL,
-                                               referer: String,
-                                               ua: String,
-                                               webView: WKWebView,
-                                               destinationURL: URL,
-                                               itemID: UUID) async throws {
-        let baseReq = await authorizedRequest(for: sourceURL, referer: referer, ua: ua, webView: webView)
-
-        // Probe server for Content-Length and Range support
-        var probeReq = baseReq
-        probeReq.httpMethod = "HEAD"
-        var totalSize: Int64 = 0
-        var supportsRanges = false
-
-        if let (_, resp) = try? await URLSession.shared.data(for: probeReq),
-           let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-            totalSize = http.expectedContentLength
-            let acceptRanges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
-            supportsRanges = acceptRanges.contains("bytes")
+        let alreadyHavePartial = ((try? FileManager.default.attributesOfItem(atPath: partialURL.path)[.size] as? Int64) ?? 0) > 0
+        if useTurbo && !alreadyHavePartial {
+            if let turboDone = try? await attemptSafeTurbo4x(
+                sourceURL: sourceURL,
+                referer: referer,
+                profile: profiles[0],
+                destinationURL: destinationURL,
+                itemID: itemID
+            ), turboDone {
+                return
+            }
+            try Task.checkCancellation()
+            await updateNote(itemID, "Switching to Stealth Resumable Bypass...")
         }
 
-        // Fallback Range probe if HEAD didn't reveal size/ranges
-        if !supportsRanges || totalSize <= 0 {
-            var rangeProbe = baseReq
-            rangeProbe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-            if let (_, resp) = try? await URLSession.shared.data(for: rangeProbe),
-               let http = resp as? HTTPURLResponse, http.statusCode == 206,
-               let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-               let totalPart = contentRange.split(separator: "/").last,
-               let parsedTotal = Int64(totalPart) {
-                totalSize = parsedTotal
-                supportsRanges = true
+        var lastError: Error = AvengerDownloadError.httpStatus(410)
+
+        for (profileIndex, profile) in profiles.enumerated() {
+            try Task.checkCancellation()
+            if profileIndex > 0 {
+                await updateNote(itemID, "Bypassing block: \(profile.name)...")
+            }
+
+            var networkRetry = 0
+            while networkRetry < 3 {
+                try Task.checkCancellation()
+                let req = await buildRequest(for: sourceURL, referer: referer, profile: profile)
+                let streamer = AvengerStreamingDownloader()
+
+                do {
+                    try await streamer.stream(request: req, to: partialURL) { [weak self] written, expected, speed in
+                        DispatchQueue.main.async {
+                            guard let self = self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+                            self.items[idx].downloadedBytes = written
+                            if expected > 0 {
+                                self.items[idx].totalBytes = expected
+                                self.items[idx].progress = min(0.98, Double(written) / Double(expected))
+                            }
+                            self.items[idx].speedBytesPerSec = speed
+                            self.items[idx].statusNote = profileIndex == 0 ? nil : "Bypass active: \(profile.name)"
+                        }
+                    }
+
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    try FileManager.default.moveItem(at: partialURL, to: destinationURL)
+                    return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
+                    if avengerIsRecoverableNetworkError(error) {
+                        networkRetry += 1
+                        if networkRetry < 3 {
+                            await updateNote(itemID, "Network interrupted — retrying (\(networkRetry)/3)...")
+                            try await Task.sleep(nanoseconds: UInt64(networkRetry * 2) * 1_000_000_000)
+                            continue
+                        } else {
+                            throw error
+                        }
+                    } else if let dlErr = error as? AvengerDownloadError, dlErr.isServerBlockOrExpired {
+                        // Delete corrupt partial if it was an HTML block response
+                        if case .invalidMediaResponse = dlErr {
+                            try? FileManager.default.removeItem(at: partialURL)
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
             }
         }
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dl_\(itemID.uuidString)", isDirectory: true)
+        throw lastError
+    }
+
+    private func attemptSafeTurbo4x(sourceURL: URL,
+                                    referer: String,
+                                    profile: AvengerBypassProfile,
+                                    destinationURL: URL,
+                                    itemID: UUID) async throws -> Bool {
+        var probeReq = await buildRequest(for: sourceURL, referer: referer, profile: profile)
+        probeReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+
+        let (_, resp) = try await URLSession.shared.data(for: probeReq)
+        guard let http = resp as? HTTPURLResponse,
+              http.statusCode == 206,
+              !AvengerMediaValidator.isDisallowedContentType(http.value(forHTTPHeaderField: "Content-Type")),
+              let rangeStr = http.value(forHTTPHeaderField: "Content-Range"),
+              let totalPart = rangeStr.split(separator: "/").last,
+              let totalSize = Int64(totalPart),
+              totalSize >= 5_000_000 else {
+            return false
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("turbo_\(itemID.uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
+        let baseReq = await buildRequest(for: sourceURL, referer: referer, profile: profile)
+        let chunks = 4
+        let chunkSize = totalSize / Int64(chunks)
         var requests: [URLRequest] = []
-        if supportsRanges && totalSize >= 1_500_000 {
-            // Split into 8 parallel high-speed byte-range connections
-            let chunkCount = 8
-            let chunkSize = totalSize / Int64(chunkCount)
-            for i in 0..<chunkCount {
-                let start = Int64(i) * chunkSize
-                let end = (i == chunkCount - 1) ? (totalSize - 1) : (start + chunkSize - 1)
-                var req = baseReq
-                req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                requests.append(req)
-            }
-        } else {
-            requests = [baseReq]
+        for i in 0..<chunks {
+            let start = Int64(i) * chunkSize
+            let end = (i == chunks - 1) ? (totalSize - 1) : (start + chunkSize - 1)
+            var req = baseReq
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            requests.append(req)
         }
 
-        let downloader = AvengerParallelFileDownloader()
-        let partURLs = try await downloader.downloadParallel(
-            requests: requests,
-            totalSize: totalSize,
-            tempDir: tempDir
-        ) { [weak self] written, expected, speed in
+        await updateNote(itemID, "Turbo 4x Speed...")
+        let turbo = AvengerTurboChunkDownloader()
+        let parts = try await turbo.downloadChunks(requests: requests, totalSize: totalSize, tempDir: tempDir) { [weak self] written, expected, speed in
             DispatchQueue.main.async {
                 guard let self = self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
                 self.items[idx].downloadedBytes = written
@@ -1136,36 +2076,36 @@ final class AvengerDownloadManager: ObservableObject {
                 self.items[idx].progress = 0.99
             }
         }
-
-        try mergeFiles(partURLs, into: destinationURL)
+        try mergeFiles(parts, into: destinationURL)
+        return true
     }
 
-    // MARK: Parallel 8-Worker HLS (.m3u8) Downloader
-    private func downloadHLSStream(playlistURL: URL,
-                                   referer: String,
-                                   ua: String,
-                                   webView: WKWebView,
-                                   destinationURL: URL,
-                                   itemID: UUID) async throws {
-        let req = await authorizedRequest(for: playlistURL, referer: referer, ua: ua, webView: webView)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw NSError(domain: "AvengerHLS", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "Failed to load HLS playlist (HTTP \(http.statusCode))"])
-        }
-        guard var playlistText = String(data: data, encoding: .utf8) else {
-            throw NSError(domain: "AvengerHLS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid HLS playlist"])
+    // MARK: Resumable HLS (.m3u8) Downloader (Persistent Segment Cache + TS Cleaning + Anti-Block Bypass)
+    private func downloadResumableHLS(playlistURL: URL,
+                                      referer: String,
+                                      destinationURL: URL,
+                                      itemID: UUID) async throws {
+        let (data, activeProfile) = try await fetchWithBypassProfiles(url: playlistURL, referer: referer, primaryUA: primaryUserAgent)
+        guard var playlistText = String(data: data, encoding: .utf8),
+              playlistText.contains("#EXTM3U") else {
+            throw AvengerDownloadError.invalidPlaylist("Server did not return a valid HLS playlist. Tap Refresh Link.")
         }
 
         var activeBaseURL = playlistURL
 
-        // If still a master playlist, pick highest-bandwidth variant automatically
         if playlistText.contains("#EXT-X-STREAM-INF") {
-            let variants = await parseHLSVariants(masterURL: playlistURL, baseTitle: "Video", referer: referer, ua: ua, webView: webView)
-            if let best = variants.sorted(by: { $0.sortScore > $1.sortScore }).first, let bestURL = URL(string: best.url) {
+            let variants = await parseHLSVariants(
+                masterURL: playlistURL,
+                baseTitle: "Video",
+                referer: referer,
+                ua: activeProfile.userAgent,
+                duration: 0,
+                isLikelyAd: false
+            )
+            if let best = variants.sorted(by: { $0.sortScore > $1.sortScore }).first,
+               let bestURL = URL(string: best.url) {
                 activeBaseURL = bestURL
-                let vReq = await authorizedRequest(for: bestURL, referer: referer, ua: ua, webView: webView)
-                let (vData, _) = try await URLSession.shared.data(for: vReq)
+                let (vData, _) = try await fetchWithBypassProfiles(url: bestURL, referer: referer, primaryUA: activeProfile.userAgent)
                 if let vText = String(data: vData, encoding: .utf8) {
                     playlistText = vText
                 }
@@ -1173,8 +2113,7 @@ final class AvengerDownloadManager: ObservableObject {
         }
 
         if playlistText.contains("#EXT-X-KEY") && !playlistText.contains("METHOD=NONE") {
-            throw NSError(domain: "AvengerHLS", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "This stream is DRM/AES encrypted and cannot be downloaded directly."])
+            throw AvengerDownloadError.encryptedStream
         }
 
         var segmentURLs: [URL] = []
@@ -1198,74 +2137,83 @@ final class AvengerDownloadManager: ObservableObject {
             }
         }
 
-        guard !segmentURLs.isEmpty else {
-            throw NSError(domain: "AvengerHLS", code: -3, userInfo: [NSLocalizedDescriptionKey: "No video segments found in stream."])
+        guard !segmentURLs.isEmpty else { throw AvengerDownloadError.noSegments }
+
+        let cacheDir = hlsCacheDirectory(for: itemID)
+        let totalSegments = segmentURLs.count
+        var completedCount = 0
+        var existingBytes: Int64 = 0
+        var pendingIndices: [Int] = []
+
+        for idx in 0..<totalSegments {
+            let segFile = cacheDir.appendingPathComponent("seg_\(idx).ts")
+            if let size = (try? FileManager.default.attributesOfItem(atPath: segFile.path)[.size] as? Int64), size > 0 {
+                completedCount += 1
+                existingBytes += size
+            } else {
+                pendingIndices.append(idx)
+            }
         }
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("hls_\(itemID.uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let startTime = Date()
+        var sessionBytes: Int64 = 0
+        let concurrency = 3
 
         let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 12
-        config.timeoutIntervalForRequest = 25
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 20
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        let totalSegments = segmentURLs.count
-        let startTime = Date()
-        var completedSegments = 0
-        var totalBytes: Int64 = 0
-        var segmentFiles: [Int: URL] = [:]
+        let allProfiles = AvengerBypassProfile.profiles(primaryUA: primaryUserAgent)
+        var nextPos = 0
 
-        // Download 8 segments concurrently
-        let maxConcurrency = 8
-        var nextIndex = 0
-
-        try await withThrowingTaskGroup(of: (Int, URL, Int64).self) { group in
-            func enqueue(_ idx: Int) async {
-                let segURL = segmentURLs[idx]
-                let segReq = await self.authorizedRequest(for: segURL, referer: referer, ua: ua, webView: webView)
+        try await withThrowingTaskGroup(of: Int64.self) { group in
+            func enqueue(_ segIdx: Int) {
+                let segURL = segmentURLs[segIdx]
+                let destFile = cacheDir.appendingPathComponent("seg_\(segIdx).ts")
                 group.addTask {
                     try Task.checkCancellation()
-                    let (segData, segResp) = try await session.data(for: segReq)
-                    if let http = segResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                        throw NSError(domain: "AvengerHLS", code: http.statusCode,
-                                      userInfo: [NSLocalizedDescriptionKey: "Segment \(idx) failed (HTTP \(http.statusCode))"])
-                    }
-                    let file = tempDir.appendingPathComponent("seg_\(idx).ts")
-                    try segData.write(to: file)
-                    return (idx, file, Int64(segData.count))
+                    let rawData = try await self.downloadSingleSegmentWithRetry(
+                        url: segURL,
+                        referer: referer,
+                        profiles: allProfiles,
+                        session: session
+                    )
+                    // Strip disguised image headers if movie host prepended fake PNG/GIF bytes before 0x47
+                    let cleanedData = AvengerMediaValidator.cleanSegmentData(rawData)
+                    try cleanedData.write(to: destFile)
+                    return Int64(cleanedData.count)
                 }
             }
 
-            while nextIndex < min(maxConcurrency, totalSegments) {
-                await enqueue(nextIndex)
-                nextIndex += 1
+            while nextPos < min(concurrency, pendingIndices.count) {
+                enqueue(pendingIndices[nextPos])
+                nextPos += 1
             }
 
-            for try await (idx, file, bytes) in group {
-                segmentFiles[idx] = file
-                completedSegments += 1
-                totalBytes += bytes
-
-                let elapsed = max(0.2, Date().timeIntervalSince(startTime))
-                let speed = Double(totalBytes) / elapsed
-                let progress = min(0.98, Double(completedSegments) / Double(totalSegments))
-                let estTotal = Int64(Double(totalBytes) / max(0.01, progress))
+            for try await bytes in group {
+                completedCount += 1
+                sessionBytes += bytes
+                let totalNow = existingBytes + sessionBytes
+                let elapsed = max(0.25, Date().timeIntervalSince(startTime))
+                let speed = Double(sessionBytes) / elapsed
+                let progress = min(0.98, Double(completedCount) / Double(totalSegments))
+                let estTotal = Int64(Double(totalNow) / max(0.01, progress))
 
                 await MainActor.run {
                     if let row = self.items.firstIndex(where: { $0.id == itemID }) {
                         self.items[row].progress = progress
-                        self.items[row].downloadedBytes = totalBytes
+                        self.items[row].downloadedBytes = totalNow
                         self.items[row].totalBytes = estTotal
                         self.items[row].speedBytesPerSec = speed
+                        self.items[row].statusNote = "Segment \(completedCount)/\(totalSegments)"
                     }
                 }
 
-                if nextIndex < totalSegments {
-                    await enqueue(nextIndex)
-                    nextIndex += 1
+                if nextPos < pendingIndices.count {
+                    enqueue(pendingIndices[nextPos])
+                    nextPos += 1
                 }
             }
         }
@@ -1274,14 +2222,148 @@ final class AvengerDownloadManager: ObservableObject {
             if let row = self.items.firstIndex(where: { $0.id == itemID }) {
                 self.items[row].status = .merging
                 self.items[row].progress = 0.99
+                self.items[row].statusNote = "Combining video segments..."
             }
         }
 
-        let ordered = (0..<totalSegments).compactMap { segmentFiles[$0] }
+        let ordered = (0..<totalSegments).map { cacheDir.appendingPathComponent("seg_\($0).ts") }
         try mergeFiles(ordered, into: destinationURL)
+        try? FileManager.default.removeItem(at: cacheDir)
     }
 
-    // MARK: Streaming Disk Merge (Safe for Large Movie Files)
+    private func downloadSingleSegmentWithRetry(url: URL,
+                                                referer: String,
+                                                profiles: [AvengerBypassProfile],
+                                                session: URLSession) async throws -> Data {
+        var lastError: Error = AvengerDownloadError.httpStatus(410)
+        for profile in profiles {
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+                let req = await buildRequest(for: url, referer: referer, profile: profile)
+                do {
+                    let (data, resp) = try await session.data(for: req)
+                    if let http = resp as? HTTPURLResponse {
+                        if (200...299).contains(http.statusCode) {
+                            if AvengerMediaValidator.isDisallowedContentType(http.value(forHTTPHeaderField: "Content-Type")) ||
+                               AvengerMediaValidator.inspect(data: data) == .invalidHTML {
+                                lastError = AvengerDownloadError.invalidMediaResponse("Segment blocked with HTML page.")
+                                break
+                            }
+                            return data
+                        }
+                        lastError = AvengerDownloadError.httpStatus(http.statusCode)
+                        if http.statusCode == 403 || http.statusCode == 410 || http.statusCode == 429 || http.statusCode == 503 {
+                            break
+                        }
+                    } else {
+                        return data
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
+                    if avengerIsRecoverableNetworkError(error) && attempt == 0 {
+                        try await Task.sleep(nanoseconds: 1_500_000_000)
+                        continue
+                    }
+                    throw error
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private func fetchWithBypassProfiles(url: URL,
+                                         referer: String,
+                                         primaryUA: String) async throws -> (Data, AvengerBypassProfile) {
+        let profiles = AvengerBypassProfile.profiles(primaryUA: primaryUA)
+        var lastError: Error = AvengerDownloadError.httpStatus(410)
+
+        for profile in profiles {
+            try Task.checkCancellation()
+            let req = await buildRequest(for: url, referer: referer, profile: profile)
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    if (200...299).contains(http.statusCode) {
+                        if AvengerMediaValidator.inspect(data: data) == .invalidHTML {
+                            lastError = AvengerDownloadError.invalidMediaResponse("Server returned HTML page.")
+                            continue
+                        }
+                        return (data, profile)
+                    }
+                    lastError = AvengerDownloadError.httpStatus(http.statusCode)
+                } else {
+                    return (data, profile)
+                }
+            } catch {
+                lastError = error
+                if avengerIsRecoverableNetworkError(error) {
+                    throw error
+                }
+            }
+        }
+        throw lastError
+    }
+
+    // MARK: Request Builder & Disk Merge
+    private func buildRequest(for url: URL, referer: String, profile: AvengerBypassProfile) async -> URLRequest {
+        var req = URLRequest(url: url)
+        req.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+
+        switch profile.refererMode {
+        case .fullPage:
+            if !referer.isEmpty {
+                req.setValue(referer, forHTTPHeaderField: "Referer")
+            }
+        case .rootDomain:
+            if let refURL = URL(string: referer), let scheme = refURL.scheme, let host = refURL.host {
+                req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+            }
+        case .none:
+            break
+        }
+
+        if profile.includeOrigin,
+           let refURL = URL(string: referer),
+           let scheme = refURL.scheme,
+           let host = refURL.host {
+            req.setValue("\(scheme)://\(host)", forHTTPHeaderField: "Origin")
+        }
+
+        if profile.includeSecFetch {
+            req.setValue("video", forHTTPHeaderField: "Sec-Fetch-Dest")
+            req.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+            let sameSite = (URL(string: referer)?.host == url.host)
+            req.setValue(sameSite ? "same-origin" : "cross-site", forHTTPHeaderField: "Sec-Fetch-Site")
+        }
+
+        if profile.includeCookies, let cookieStr = await cookieHeader(for: url) {
+            req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
+        }
+        return req
+    }
+
+    private func cookieHeader(for url: URL) async -> String? {
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            DispatchQueue.main.async {
+                WKWebsiteDataStore.default().httpCookieStore.getAllCookies { all in
+                    cont.resume(returning: all)
+                }
+            }
+        }
+        let host = (url.host ?? "").lowercased()
+        let matching = cookies.filter { cookie in
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return host == domain || host.hasSuffix("." + domain)
+        }
+        guard !matching.isEmpty else { return nil }
+        return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
     private func mergeFiles(_ parts: [URL], into destination: URL) throws {
         try? FileManager.default.removeItem(at: destination)
         if parts.count == 1 {
@@ -1293,7 +2375,7 @@ final class AvengerDownloadManager: ObservableObject {
         let writer = try FileHandle(forWritingTo: destination)
         defer { try? writer.close() }
 
-        let bufferSize = 1_048_576 // 1 MB chunks
+        let bufferSize = 1_048_576
         for part in parts {
             let reader = try FileHandle(forReadingFrom: part)
             defer { try? reader.close() }
@@ -1308,33 +2390,12 @@ final class AvengerDownloadManager: ObservableObject {
         }
     }
 
-    private func authorizedRequest(for url: URL, referer: String, ua: String, webView: WKWebView) async -> URLRequest {
-        var req = URLRequest(url: url)
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        if !referer.isEmpty {
-            req.setValue(referer, forHTTPHeaderField: "Referer")
-        }
-        if let cookieStr = await cookieHeader(for: url, from: webView) {
-            req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
-        }
-        return req
-    }
-
-    private func cookieHeader(for url: URL, from webView: WKWebView) async -> String? {
-        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
-            DispatchQueue.main.async {
-                webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { all in
-                    cont.resume(returning: all)
-                }
+    private func updateNote(_ id: UUID, _ note: String) async {
+        await MainActor.run {
+            if let idx = self.items.firstIndex(where: { $0.id == id }) {
+                self.items[idx].statusNote = note
             }
         }
-        let host = (url.host ?? "").lowercased()
-        let matching = cookies.filter { cookie in
-            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return host == domain || host.hasSuffix("." + domain)
-        }
-        guard !matching.isEmpty else { return nil }
-        return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
     private func sanitizeFileName(_ name: String) -> String {
@@ -1348,12 +2409,12 @@ final class AvengerDownloadManager: ObservableObject {
     private func loadItems() {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([AvengerDownloadTaskItem].self, from: data) else { return }
-        // Mark interrupted downloads from prior session as failed
         items = decoded.map { item in
             var copy = item
             if copy.status == .downloading || copy.status == .merging {
-                copy.status = .failed
-                copy.errorMessage = "Interrupted when app closed."
+                copy.status = .paused
+                copy.speedBytesPerSec = 0
+                copy.statusNote = "Paused when app closed — tap Resume"
             }
             return copy
         }
@@ -1463,6 +2524,13 @@ final class AvengerTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         ))
     }
 
+    /// Clears old/ad video URLs and re-scans the currently active video on the page
+    func refreshDetectedVideos() {
+        detectedVideos.removeAll()
+        let js = "if (window.__avengerResetAndRescan) { window.__avengerResetAndRescan(); }"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func handleScriptMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
@@ -1474,6 +2542,8 @@ final class AvengerTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             let title = (body["title"] as? String) ?? self.title
             let referer = (body["referer"] as? String) ?? self.urlString
             let size = (body["size"] as? NSNumber)?.int64Value ?? 0
+            let duration = (body["duration"] as? NSNumber)?.doubleValue ?? 0
+            let isAd = (body["isAd"] as? Bool) ?? false
 
             let detected = AvengerDetectedVideo(
                 title: title,
@@ -1482,17 +2552,29 @@ final class AvengerTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
                 format: format,
                 referer: referer,
                 sortScore: Self.qualityScore(for: quality, format: format),
-                estimatedBytes: size > 0 ? size : nil
+                estimatedBytes: size > 0 ? size : nil,
+                durationSeconds: duration,
+                isLikelyAd: isAd
             )
 
             DispatchQueue.main.async {
-                if !self.detectedVideos.contains(where: { $0.url == detected.url }) {
+                if let existingIdx = self.detectedVideos.firstIndex(where: { $0.url == detected.url }) {
+                    // Update duration if we learned it once playback started
+                    if detected.durationSeconds > 0 {
+                        self.detectedVideos[existingIdx].durationSeconds = detected.durationSeconds
+                        self.detectedVideos[existingIdx].isLikelyAd = detected.isLikelyAd
+                    }
+                } else {
                     self.detectedVideos.append(detected)
                 }
             }
         } else if type == "openPicker" {
             DispatchQueue.main.async {
                 self.onOpenVideoPicker?()
+            }
+        } else if type == "clearStreams" {
+            DispatchQueue.main.async {
+                self.detectedVideos.removeAll()
             }
         }
     }
@@ -1506,7 +2588,7 @@ final class AvengerTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         if lower.contains("480") { return 480 }
         if lower.contains("360") { return 360 }
         if lower.contains("240") { return 240 }
-        return format == "HLS" ? 900 : 600
+        return format == "MP4" ? 800 : 750
     }
 
     private func setupObservers() {
@@ -1725,7 +2807,7 @@ final class AvengerBrowserStore: ObservableObject {
         }
     }
 
-    /// Always defaults to false every time app opens (Desktop PC Mode by default).
+    /// Always defaults to false on every app launch (Desktop PC Mode by default).
     @Published var isMobileMode: Bool = false {
         didSet {
             (normalTabs + privateTabs).forEach { $0.applyMobileMode(isMobileMode) }
@@ -1871,7 +2953,6 @@ final class AvengerBrowserStore: ObservableObject {
         bindActiveTabObserver()
     }
 
-    // MARK: Persistence & Actions
     func addFavorite(title: String, url: String) {
         let palette = ["#00A884", "#E91E63", "#FF6B00", "#1E88E5", "#F9A825", "#8E24AA", "#455A64", "#D81B60"]
         let color = palette[favorites.count % palette.count]
@@ -1957,7 +3038,7 @@ final class AvengerBrowserStore: ObservableObject {
     }
 }
 
-// MARK: - UIKit Bridges (WebView, AddressField, ShareSheet, Files Exporter, Video Player)
+// MARK: - UIKit Bridges (Includes Native MP4 + Localhost TS Player)
 
 private struct AvengerWebViewContainer: UIViewRepresentable {
     let webView: WKWebView
@@ -2076,19 +3157,58 @@ private struct AvengerFileExportPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
 }
 
+/// Automatically detects `.ts` (HLS MPEG-TS) vs `.mp4` and serves `.ts` via localhost HLS so AVPlayer plays it cleanly!
 private struct AvengerVideoPlayerSheet: UIViewControllerRepresentable {
     let fileURL: URL
+
+    final class Coordinator {
+        var localServer: AvengerLocalTSServer?
+        deinit {
+            localServer?.stop()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIViewController(context: Context) -> AVPlayerViewController {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+
         let vc = AVPlayerViewController()
-        let player = AVPlayer(url: fileURL)
+        let container = AvengerMediaValidator.inspectFile(at: fileURL)
+        let playbackURL: URL
+
+        if container == .mpegTS || fileURL.pathExtension.lowercased() == "ts" {
+            let server = AvengerLocalTSServer()
+            if let hlsURL = server.start(for: fileURL) {
+                context.coordinator.localServer = server
+                playbackURL = hlsURL
+            } else {
+                playbackURL = fileURL
+            }
+        } else {
+            playbackURL = fileURL
+        }
+
+        let player = AVPlayer(url: playbackURL)
         vc.player = player
         player.play()
         return vc
     }
+
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+        coordinator.localServer?.stop()
+        coordinator.localServer = nil
+    }
 }
 
-// MARK: - Video Resolution Picker Sheet
+// MARK: - Video Resolution Picker Sheet (With One-Tap Refresh to Skip Ad Videos)
 
 private struct AvengerVideoResolutionSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -2103,6 +3223,44 @@ private struct AvengerVideoResolutionSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                // One-tap Refresh banner when an ad video played first
+                Section {
+                    Button {
+                        Task { await refreshActiveVideos() }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.title2)
+                                .foregroundColor(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Refresh Video List (Skip Ad)")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.primary)
+                                Text("Wait for the ad to finish, then tap here to capture the real video")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if isResolving {
+                                ProgressView()
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Toggle(isOn: $downloadManager.turboModeEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Turbo 4x Speed")
+                                .font(.subheadline.bold())
+                            Text(downloadManager.turboModeEnabled
+                                 ? "4 parallel chunks (auto-switches to Stealth if blocked)"
+                                 : "Stealth Anti-Block Mode (best for strict servers & resume)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 if isResolving {
                     HStack(spacing: 12) {
                         ProgressView()
@@ -2115,13 +3273,13 @@ private struct AvengerVideoResolutionSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No direct video stream captured yet.")
                             .font(.headline)
-                        Text("Start playing the video for 2 seconds, then tap Download again so the browser captures the video stream URL.")
+                        Text("Play the real video for 2 seconds after any ad finishes, then tap Refresh above.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 6)
                 } else {
-                    Section(header: Text("Select Resolution (8x Parallel Speed)")) {
+                    Section(header: Text("Select Resolution")) {
                         ForEach(options) { option in
                             Button {
                                 downloadManager.startDownload(option: option, webView: tab.webView)
@@ -2133,17 +3291,27 @@ private struct AvengerVideoResolutionSheet: View {
                                 HStack(spacing: 12) {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 10)
-                                            .fill(Color.blue.opacity(0.18))
+                                            .fill(option.isLikelyAd ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18))
                                             .frame(width: 42, height: 42)
                                         Image(systemName: "arrow.down.circle.fill")
                                             .font(.title2)
-                                            .foregroundColor(.blue)
+                                            .foregroundColor(option.isLikelyAd ? .orange : .blue)
                                     }
 
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(option.qualityLabel)
-                                            .font(.headline)
-                                            .foregroundColor(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(option.qualityLabel)
+                                                .font(.headline)
+                                                .foregroundColor(.primary)
+                                            if option.isLikelyAd {
+                                                Text("Ad?")
+                                                    .font(.caption2.bold())
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Capsule().fill(Color.orange.opacity(0.25)))
+                                                    .foregroundColor(.orange)
+                                            }
+                                        }
                                         HStack(spacing: 8) {
                                             Text(option.format)
                                                 .font(.caption.bold())
@@ -2151,6 +3319,12 @@ private struct AvengerVideoResolutionSheet: View {
                                                 .padding(.vertical, 2)
                                                 .background(Capsule().fill(Color.blue.opacity(0.2)))
                                                 .foregroundColor(.blue)
+                                            let durText = avengerFormatDuration(option.durationSeconds)
+                                            if !durText.isEmpty {
+                                                Text(durText)
+                                                    .font(.caption.bold())
+                                                    .foregroundColor(.green)
+                                            }
                                             if let bytes = option.estimatedBytes, bytes > 0 {
                                                 Text(avengerFormatBytes(bytes))
                                                     .font(.caption)
@@ -2205,16 +3379,24 @@ private struct AvengerVideoResolutionSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button {
+                        Task { await refreshActiveVideos() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
                     Button {
                         dismiss()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                             onOpenDownloads()
                         }
                     } label: {
-                        Label("Downloads", systemImage: "arrow.down.circle")
+                        Image(systemName: "arrow.down.circle")
                     }
                 }
+            }
+            .refreshable {
+                await refreshActiveVideos()
             }
             .task {
                 isResolving = true
@@ -2223,13 +3405,24 @@ private struct AvengerVideoResolutionSheet: View {
             }
         }
     }
+
+    private func refreshActiveVideos() async {
+        isResolving = true
+        await MainActor.run {
+            tab.refreshDetectedVideos()
+        }
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        options = await downloadManager.resolveOptions(from: tab.detectedVideos, webView: tab.webView)
+        isResolving = false
+    }
 }
 
-// MARK: - Downloads List Sheet
+// MARK: - Downloads List Sheet (With Pause, Resume, Wait-for-Network & Refresh Link)
 
 private struct AvengerDownloadsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var downloadManager: AvengerDownloadManager
+    var onOpenSourcePage: (String) -> Void
 
     @State private var exportItem: AvengerExportURL?
     @State private var playItem: AvengerExportURL?
@@ -2237,6 +3430,17 @@ private struct AvengerDownloadsSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if !downloadManager.isNetworkOnline {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.slash")
+                            .foregroundColor(.orange)
+                        Text("Offline — active downloads are paused and will auto-resume when network returns.")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 if downloadManager.items.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "arrow.down.circle")
@@ -2272,21 +3476,77 @@ private struct AvengerDownloadsSheet: View {
                                 ProgressView(value: item.progress)
                                     .tint(.blue)
                                 HStack {
-                                    Text(item.status == .merging
-                                         ? "Combining chunks..."
-                                         : "\(avengerFormatBytes(item.downloadedBytes)) / \(item.totalBytes > 0 ? avengerFormatBytes(item.totalBytes) : "...")")
+                                    Text(item.statusNote ?? "\(avengerFormatBytes(item.downloadedBytes)) / \(item.totalBytes > 0 ? avengerFormatBytes(item.totalBytes) : "...")")
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
+                                        .lineLimit(1)
                                     Spacer()
                                     if item.status == .downloading {
                                         Text(avengerFormatSpeed(item.speedBytesPerSec))
                                             .font(.caption2.bold())
                                             .foregroundColor(.blue)
                                     }
-                                    Button("Cancel", role: .destructive) {
-                                        downloadManager.cancelDownload(item.id)
+                                }
+                                if item.status == .downloading {
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            downloadManager.pauseDownload(item.id)
+                                        } label: {
+                                            Label("Pause", systemImage: "pause.fill")
+                                                .font(.caption.bold())
+                                        }
+                                        .buttonStyle(.bordered)
+
+                                        Button(role: .destructive) {
+                                            downloadManager.cancelDownload(item.id)
+                                        } label: {
+                                            Label("Cancel", systemImage: "xmark")
+                                                .font(.caption.bold())
+                                        }
+                                        .buttonStyle(.bordered)
                                     }
-                                    .font(.caption.bold())
+                                }
+                            } else if item.status == .paused || item.status == .waitingForNetwork || item.status == .failed || item.status == .cancelled {
+                                if item.progress > 0 {
+                                    ProgressView(value: item.progress)
+                                        .tint(.orange)
+                                }
+                                if let note = item.statusNote {
+                                    Text(note)
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                }
+                                if let err = item.errorMessage {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.red)
+                                }
+                                HStack(spacing: 10) {
+                                    Button {
+                                        downloadManager.resumeDownload(item.id)
+                                    } label: {
+                                        Label("Resume", systemImage: "play.fill")
+                                            .font(.caption.bold())
+                                    }
+                                    .buttonStyle(.borderedProminent)
+
+                                    if !item.refererURL.isEmpty {
+                                        Button {
+                                            dismiss()
+                                            onOpenSourcePage(item.refererURL)
+                                        } label: {
+                                            Label("Refresh Link", systemImage: "arrow.clockwise")
+                                                .font(.caption.bold())
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+
+                                    Spacer()
+                                    if item.downloadedBytes > 0 {
+                                        Text("\(avengerFormatBytes(item.downloadedBytes)) saved")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             } else if item.status == .completed {
                                 HStack(spacing: 12) {
@@ -2314,10 +3574,6 @@ private struct AvengerDownloadsSheet: View {
                                             .foregroundColor(.secondary)
                                     }
                                 }
-                            } else if let err = item.errorMessage {
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundColor(.red)
                             }
                         }
                         .padding(.vertical, 6)
@@ -2354,6 +3610,12 @@ private struct AvengerDownloadsSheet: View {
             Text("\(Int(item.progress * 100))%")
                 .font(.caption.bold())
                 .foregroundColor(.blue)
+        case .paused:
+            Image(systemName: "pause.circle.fill")
+                .foregroundColor(.orange)
+        case .waitingForNetwork:
+            Image(systemName: "wifi.exclamationmark")
+                .foregroundColor(.orange)
         case .merging:
             Text("Finalizing")
                 .font(.caption.bold())
@@ -2493,7 +3755,6 @@ private struct AvengerStartPageView: View {
             AvengerStartWallpaper(isPrivate: vm.isPrivateMode)
 
             VStack(spacing: 0) {
-                // Top Floating Segmented Pill (Favorites, Bookmarks, Reading List, History, Downloads)
                 HStack(spacing: 0) {
                     ForEach(AvengerStartSection.allCases, id: \.self) { section in
                         Button {
@@ -2528,7 +3789,6 @@ private struct AvengerStartPageView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 14)
 
-                // Active Section Content
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 20) {
                         switch vm.startPageSection {
@@ -2884,9 +4144,44 @@ private struct AvengerStartPageView: View {
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.8))
                                     Spacer()
+                                    if item.status == .downloading {
+                                        Button("Pause") { downloadManager.pauseDownload(item.id) }
+                                            .font(.caption2.bold())
+                                            .foregroundColor(.orange)
+                                    }
                                     Button("Cancel") { downloadManager.cancelDownload(item.id) }
                                         .font(.caption2.bold())
                                         .foregroundColor(.red)
+                                }
+                            } else if item.status == .paused || item.status == .waitingForNetwork || item.status == .failed {
+                                if let err = item.errorMessage ?? item.statusNote {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
+                                HStack(spacing: 10) {
+                                    Button {
+                                        downloadManager.resumeDownload(item.id)
+                                    } label: {
+                                        Label("Resume", systemImage: "play.fill")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(Color.blue))
+                                    }
+                                    if !item.refererURL.isEmpty {
+                                        Button {
+                                            onOpenURL(item.refererURL)
+                                        } label: {
+                                            Label("Refresh Link", systemImage: "arrow.clockwise")
+                                                .font(.caption.bold())
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .avengerGlassCapsule()
+                                        }
+                                    }
                                 }
                             } else if item.status == .completed {
                                 HStack(spacing: 10) {
@@ -3316,6 +4611,7 @@ struct ContentView: View {
     @State private var showDownloadsSheet: Bool = false
     @State private var exportFileToFiles: AvengerExportURL?
     @State private var playVideoFile: AvengerExportURL?
+    @State private var didFlashRefresh: Bool = false
 
     private var shouldShowCompactPill: Bool {
         guard !vm.activeTab.isStartPage else { return false }
@@ -3350,15 +4646,30 @@ struct ContentView: View {
                 }
             }
 
-            // Layer 2: Floating Navigation Bar / Cropped Compact Pill + Quick Video Download Trigger
+            // Layer 2: Floating Navigation Bar / Cropped Compact Pill + Video Download & Ad-Skip Refresh Pill
             if !showTabSwitcher {
                 VStack(spacing: 8) {
                     Spacer()
 
-                    // Compact quick-download badge whenever a video stream is detected on the current page
                     if !vm.activeTab.isStartPage && !vm.activeTab.detectedVideos.isEmpty && !isAddressBarFocused && !keyboard.isVisible {
-                        HStack {
+                        HStack(spacing: 8) {
                             Spacer()
+
+                            // One-tap Refresh to clear pre-roll ad video & re-capture active video
+                            Button {
+                                vm.activeTab.refreshDetectedVideos()
+                                withAnimation { didFlashRefresh = true }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                                    withAnimation { didFlashRefresh = false }
+                                }
+                            } label: {
+                                Image(systemName: didFlashRefresh ? "checkmark" : "arrow.clockwise")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(didFlashRefresh ? .green : .white)
+                                    .frame(width: 36, height: 36)
+                                    .avengerGlassCircle(darkTint: true)
+                            }
+
                             Button {
                                 vm.showVideoResolutionPicker = true
                             } label: {
@@ -3427,7 +4738,10 @@ struct ContentView: View {
             )
         }
         .sheet(isPresented: $showDownloadsSheet) {
-            AvengerDownloadsSheet(downloadManager: downloadManager)
+            AvengerDownloadsSheet(
+                downloadManager: downloadManager,
+                onOpenSourcePage: { url in openURL(url) }
+            )
         }
         .sheet(item: $exportFileToFiles) { wrapper in
             AvengerFileExportPicker(fileURL: wrapper.url)
@@ -3616,6 +4930,12 @@ struct ContentView: View {
                 vm.showVideoResolutionPicker = true
             } label: {
                 Label("Download Video on Page", systemImage: "arrow.down.circle.fill")
+            }
+
+            Button {
+                vm.activeTab.refreshDetectedVideos()
+            } label: {
+                Label("Refresh Active Video (Skip Ad)", systemImage: "arrow.clockwise")
             }
 
             Button {
