@@ -16,6 +16,10 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Ensure App Icon is 1024x1024 PNG
+        run: |
+          sips -s format png -z 1024 1024 Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png --out Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
       - name: Generate Xcode project
         run: xcodegen generate
 
