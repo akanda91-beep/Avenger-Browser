@@ -5,28 +5,28 @@ import UIKit
 
 // MARK: - Data Models
 
-struct FavoriteItem: Identifiable, Codable, Equatable {
+struct AvengerFavorite: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var url: String
     var colorHex: String
 }
 
-struct HistoryItem: Identifiable, Codable, Equatable {
+struct AvengerHistoryEntry: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var url: String
     var date: Date
 }
 
-struct ReadingListItem: Identifiable, Codable, Equatable {
+struct AvengerReadingItem: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var url: String
     var addedDate: Date
 }
 
-enum StartPageSection: Int, CaseIterable {
+enum AvengerStartSection: Int, CaseIterable {
     case favorites = 0
     case bookmarks = 1
     case readingList = 2
@@ -53,8 +53,8 @@ enum StartPageSection: Int, CaseIterable {
 
 // MARK: - Color Hex Helper
 
-extension Color {
-    init(hex: String) {
+private extension Color {
+    init(avengerHex hex: String) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
         var int: UInt64 = 0
         Scanner(string: cleaned).scanHexInt64(&int)
@@ -77,7 +77,7 @@ extension Color {
 
 // MARK: - Liquid Glass Styling
 
-struct LiquidGlassCapsule: ViewModifier {
+private struct AvengerLiquidGlassCapsule: ViewModifier {
     var darkTint: Bool = false
 
     func body(content: Content) -> some View {
@@ -107,7 +107,7 @@ struct LiquidGlassCapsule: ViewModifier {
     }
 }
 
-struct LiquidGlassCircle: ViewModifier {
+private struct AvengerLiquidGlassCircle: ViewModifier {
     var darkTint: Bool = false
 
     func body(content: Content) -> some View {
@@ -137,19 +137,19 @@ struct LiquidGlassCircle: ViewModifier {
     }
 }
 
-extension View {
-    func liquidGlassCapsule(darkTint: Bool = false) -> some View {
-        modifier(LiquidGlassCapsule(darkTint: darkTint))
+private extension View {
+    func avengerGlassCapsule(darkTint: Bool = false) -> some View {
+        modifier(AvengerLiquidGlassCapsule(darkTint: darkTint))
     }
 
-    func liquidGlassCircle(darkTint: Bool = false) -> some View {
-        modifier(LiquidGlassCircle(darkTint: darkTint))
+    func avengerGlassCircle(darkTint: Bool = false) -> some View {
+        modifier(AvengerLiquidGlassCircle(darkTint: darkTint))
     }
 }
 
 // MARK: - Keyboard Observer (Detects Webpage Form Input)
 
-final class KeyboardObserver: ObservableObject {
+final class AvengerKeyboardObserver: ObservableObject {
     @Published var isVisible: Bool = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -176,7 +176,7 @@ final class KeyboardObserver: ObservableObject {
 
 // MARK: - Adaptive Dark Mode Script
 
-private enum AdaptiveDarkModeScript {
+private enum AvengerDarkModeScript {
     static let enableJS = """
     (function() {
         var existing = document.getElementById('avenger-adaptive-dark-style');
@@ -211,9 +211,9 @@ private enum AdaptiveDarkModeScript {
     """
 }
 
-// MARK: - Browser Tab Model (Each Tab Owns Its Live WKWebView)
+// MARK: - Tab Model
 
-final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate {
+final class AvengerTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate {
     let id = UUID()
     let isPrivate: Bool
 
@@ -336,7 +336,8 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     func applyAdaptiveDarkMode(_ enabled: Bool) {
         isAdaptiveDarkEnabled = enabled
         guard !isStartPage else { return }
-        webView.evaluateJavaScript(enabled ? AdaptiveDarkModeScript.enableJS : AdaptiveDarkModeScript.disableJS)
+        let js = enabled ? AvengerDarkModeScript.enableJS : AvengerDarkModeScript.disableJS
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func applyDesktopMode(_ enabled: Bool, reload: Bool = true) {
@@ -365,14 +366,14 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     // MARK: WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if isAdaptiveDarkEnabled {
-            webView.evaluateJavaScript(AdaptiveDarkModeScript.enableJS)
+            webView.evaluateJavaScript(AvengerDarkModeScript.enableJS, completionHandler: nil)
         }
         guard !isPrivate, !isStartPage, let url = webView.url?.absoluteString else { return }
         let pageTitle = (webView.title ?? "").isEmpty ? displayHost : (webView.title ?? displayHost)
         onRecordHistory?(pageTitle, url)
     }
 
-    // MARK: WKUIDelegate (Handle target="_blank" links)
+    // MARK: WKUIDelegate
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
@@ -406,21 +407,21 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 }
 
-// MARK: - Browser ViewModel
+// MARK: - Browser Store
 
-final class BrowserViewModel: ObservableObject {
-    @Published var normalTabs: [BrowserTab] = []
-    @Published var privateTabs: [BrowserTab] = []
+final class AvengerBrowserStore: ObservableObject {
+    @Published var normalTabs: [AvengerTab] = []
+    @Published var privateTabs: [AvengerTab] = []
     @Published var isPrivateMode: Bool = false {
         didSet { bindActiveTabObserver() }
     }
     @Published var activeNormalTabID: UUID
     @Published var activePrivateTabID: UUID
 
-    @Published var startPageSection: StartPageSection = .favorites
-    @Published var favorites: [FavoriteItem] = [] { didSet { saveFavorites() } }
-    @Published var history: [HistoryItem] = [] { didSet { saveHistory() } }
-    @Published var readingList: [ReadingListItem] = [] { didSet { saveReadingList() } }
+    @Published var startPageSection: AvengerStartSection = .favorites
+    @Published var favorites: [AvengerFavorite] = [] { didSet { saveFavorites() } }
+    @Published var history: [AvengerHistoryEntry] = [] { didSet { saveHistory() } }
+    @Published var readingList: [AvengerReadingItem] = [] { didSet { saveReadingList() } }
 
     @Published var adaptiveDarkMode: Bool {
         didSet {
@@ -444,12 +445,12 @@ final class BrowserViewModel: ObservableObject {
     private var activeTabCancellable: AnyCancellable?
 
     private enum Keys {
-        static let favorites = "browser_favorites_v2"
-        static let history = "browser_history_v2"
-        static let readingList = "browser_reading_list_v2"
-        static let adaptiveDark = "browser_adaptive_dark_v2"
-        static let desktopMode = "browser_desktop_mode_v2"
-        static let whatsNew = "browser_whats_new_v2"
+        static let favorites = "avenger_favorites_v2"
+        static let history = "avenger_history_v2"
+        static let readingList = "avenger_reading_list_v2"
+        static let adaptiveDark = "avenger_adaptive_dark_v2"
+        static let desktopMode = "avenger_desktop_mode_v2"
+        static let whatsNew = "avenger_whats_new_v2"
     }
 
     init() {
@@ -461,8 +462,8 @@ final class BrowserViewModel: ObservableObject {
         self.desktopMode = savedDesktop
         self.showWhatsNewCard = savedWhatsNew
 
-        let initialNormal = BrowserTab(isPrivate: false, adaptiveDark: savedDark, desktopMode: savedDesktop)
-        let initialPrivate = BrowserTab(isPrivate: true, adaptiveDark: savedDark, desktopMode: savedDesktop)
+        let initialNormal = AvengerTab(isPrivate: false, adaptiveDark: savedDark, desktopMode: savedDesktop)
+        let initialPrivate = AvengerTab(isPrivate: true, adaptiveDark: savedDark, desktopMode: savedDesktop)
         self.normalTabs = [initialNormal]
         self.privateTabs = [initialPrivate]
         self.activeNormalTabID = initialNormal.id
@@ -473,11 +474,11 @@ final class BrowserViewModel: ObservableObject {
         bindActiveTabObserver()
     }
 
-    var currentTabs: [BrowserTab] {
+    var currentTabs: [AvengerTab] {
         isPrivateMode ? privateTabs : normalTabs
     }
 
-    var activeTab: BrowserTab {
+    var activeTab: AvengerTab {
         if isPrivateMode {
             return privateTabs.first(where: { $0.id == activePrivateTabID }) ?? privateTabs[0]
         } else {
@@ -493,7 +494,7 @@ final class BrowserViewModel: ObservableObject {
             }
     }
 
-    private func attachHistoryCallback(to tab: BrowserTab) {
+    private func attachHistoryCallback(to tab: AvengerTab) {
         tab.onRecordHistory = { [weak self] title, url in
             DispatchQueue.main.async {
                 self?.recordHistory(title: title, url: url)
@@ -501,7 +502,7 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
-    func selectTab(_ tab: BrowserTab) {
+    func selectTab(_ tab: AvengerTab) {
         if isPrivateMode {
             activePrivateTabID = tab.id
         } else {
@@ -511,9 +512,9 @@ final class BrowserViewModel: ObservableObject {
     }
 
     @discardableResult
-    func createNewTab(inPrivate: Bool? = nil) -> BrowserTab {
+    func createNewTab(inPrivate: Bool? = nil) -> AvengerTab {
         let privateFlag = inPrivate ?? isPrivateMode
-        let tab = BrowserTab(isPrivate: privateFlag, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
+        let tab = AvengerTab(isPrivate: privateFlag, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
         if !privateFlag { attachHistoryCallback(to: tab) }
 
         if privateFlag {
@@ -527,11 +528,11 @@ final class BrowserViewModel: ObservableObject {
         return tab
     }
 
-    func closeTab(_ tab: BrowserTab) {
+    func closeTab(_ tab: AvengerTab) {
         if tab.isPrivate {
             privateTabs.removeAll { $0.id == tab.id }
             if privateTabs.isEmpty {
-                let fresh = BrowserTab(isPrivate: true, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
+                let fresh = AvengerTab(isPrivate: true, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
                 privateTabs = [fresh]
                 activePrivateTabID = fresh.id
             } else if activePrivateTabID == tab.id {
@@ -540,7 +541,7 @@ final class BrowserViewModel: ObservableObject {
         } else {
             normalTabs.removeAll { $0.id == tab.id }
             if normalTabs.isEmpty {
-                let fresh = BrowserTab(isPrivate: false, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
+                let fresh = AvengerTab(isPrivate: false, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
                 attachHistoryCallback(to: fresh)
                 normalTabs = [fresh]
                 activeNormalTabID = fresh.id
@@ -553,11 +554,11 @@ final class BrowserViewModel: ObservableObject {
 
     func closeAllCurrentTabs() {
         if isPrivateMode {
-            let fresh = BrowserTab(isPrivate: true, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
+            let fresh = AvengerTab(isPrivate: true, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
             privateTabs = [fresh]
             activePrivateTabID = fresh.id
         } else {
-            let fresh = BrowserTab(isPrivate: false, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
+            let fresh = AvengerTab(isPrivate: false, adaptiveDark: adaptiveDarkMode, desktopMode: desktopMode)
             attachHistoryCallback(to: fresh)
             normalTabs = [fresh]
             activeNormalTabID = fresh.id
@@ -574,27 +575,27 @@ final class BrowserViewModel: ObservableObject {
             normalized = "https://\(normalized)"
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        favorites.append(FavoriteItem(title: cleanTitle.isEmpty ? normalized : cleanTitle, url: normalized, colorHex: color))
+        favorites.append(AvengerFavorite(title: cleanTitle.isEmpty ? normalized : cleanTitle, url: normalized, colorHex: color))
     }
 
-    func removeFavorite(_ item: FavoriteItem) {
+    func removeFavorite(_ item: AvengerFavorite) {
         favorites.removeAll { $0.id == item.id }
     }
 
     func addToReadingList(title: String, url: String) {
         guard !url.isEmpty else { return }
         readingList.removeAll { $0.url == url }
-        readingList.insert(ReadingListItem(title: title.isEmpty ? url : title, url: url, addedDate: Date()), at: 0)
+        readingList.insert(AvengerReadingItem(title: title.isEmpty ? url : title, url: url, addedDate: Date()), at: 0)
     }
 
-    func removeFromReadingList(_ item: ReadingListItem) {
+    func removeFromReadingList(_ item: AvengerReadingItem) {
         readingList.removeAll { $0.id == item.id }
     }
 
     func recordHistory(title: String, url: String) {
         guard !url.isEmpty, url != "about:blank" else { return }
         if let first = history.first, first.url == url { return }
-        history.insert(HistoryItem(title: title, url: url, date: Date()), at: 0)
+        history.insert(AvengerHistoryEntry(title: title, url: url, date: Date()), at: 0)
         if history.count > 200 {
             history = Array(history.prefix(200))
         }
@@ -606,28 +607,28 @@ final class BrowserViewModel: ObservableObject {
 
     private func loadStoredData() {
         if let data = UserDefaults.standard.data(forKey: Keys.favorites),
-           let decoded = try? JSONDecoder().decode([FavoriteItem].self, from: data), !decoded.isEmpty {
+           let decoded = try? JSONDecoder().decode([AvengerFavorite].self, from: data), !decoded.isEmpty {
             favorites = decoded
         } else {
             favorites = [
-                FavoriteItem(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"),
-                FavoriteItem(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"),
-                FavoriteItem(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"),
-                FavoriteItem(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"),
-                FavoriteItem(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"),
-                FavoriteItem(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"),
-                FavoriteItem(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"),
-                FavoriteItem(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")
+                AvengerFavorite(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"),
+                AvengerFavorite(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"),
+                AvengerFavorite(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"),
+                AvengerFavorite(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"),
+                AvengerFavorite(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"),
+                AvengerFavorite(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"),
+                AvengerFavorite(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"),
+                AvengerFavorite(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")
             ]
         }
 
         if let data = UserDefaults.standard.data(forKey: Keys.history),
-           let decoded = try? JSONDecoder().decode([HistoryItem].self, from: data) {
+           let decoded = try? JSONDecoder().decode([AvengerHistoryEntry].self, from: data) {
             history = decoded
         }
 
         if let data = UserDefaults.standard.data(forKey: Keys.readingList),
-           let decoded = try? JSONDecoder().decode([ReadingListItem].self, from: data) {
+           let decoded = try? JSONDecoder().decode([AvengerReadingItem].self, from: data) {
             readingList = decoded
         }
     }
@@ -653,7 +654,7 @@ final class BrowserViewModel: ObservableObject {
 
 // MARK: - Persistent WKWebView Container
 
-struct WebViewContainer: UIViewRepresentable {
+private struct AvengerWebViewContainer: UIViewRepresentable {
     let webView: WKWebView
 
     func makeUIView(context: Context) -> UIView {
@@ -685,7 +686,7 @@ struct WebViewContainer: UIViewRepresentable {
 
 // MARK: - Smart URL TextField (Select-All on Tap + Rightmost Clear Button)
 
-struct AddressTextField: UIViewRepresentable {
+private struct AvengerAddressField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     var placeholder: String
@@ -732,8 +733,8 @@ struct AddressTextField: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UITextFieldDelegate {
-        var parent: AddressTextField
-        init(_ parent: AddressTextField) { self.parent = parent }
+        var parent: AvengerAddressField
+        init(_ parent: AvengerAddressField) { self.parent = parent }
 
         @objc func textChanged(_ sender: UITextField) {
             parent.text = sender.text ?? ""
@@ -766,7 +767,7 @@ struct AddressTextField: UIViewRepresentable {
 
 // MARK: - Share Sheet
 
-struct ShareSheet: UIViewControllerRepresentable {
+private struct AvengerShareSheet: UIViewControllerRepresentable {
     let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
@@ -774,9 +775,9 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Abstract Start Page Wallpaper (Matches Pic 1 & Pic 2)
+// MARK: - Abstract Start Page Wallpaper
 
-struct StartPageWallpaper: View {
+private struct AvengerStartWallpaper: View {
     var isPrivate: Bool
 
     var body: some View {
@@ -784,13 +785,12 @@ struct StartPageWallpaper: View {
             ZStack {
                 LinearGradient(
                     colors: isPrivate
-                        ? [Color(hex: "#1C1F2B"), Color(hex: "#12141C"), Color(hex: "#232838")]
-                        : [Color(hex: "#D6A3AD"), Color(hex: "#452336"), Color(hex: "#4B5D6B")],
+                        ? [Color(avengerHex: "#1C1F2B"), Color(avengerHex: "#12141C"), Color(avengerHex: "#232838")]
+                        : [Color(avengerHex: "#D6A3AD"), Color(avengerHex: "#452336"), Color(avengerHex: "#4B5D6B")],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
 
-                // Diagonal geometric band mimicking Safari's modern wallpaper
                 Path { path in
                     path.move(to: CGPoint(x: geo.size.width * 0.72, y: 0))
                     path.addLine(to: CGPoint(x: geo.size.width, y: 0))
@@ -801,8 +801,8 @@ struct StartPageWallpaper: View {
                 .fill(
                     LinearGradient(
                         colors: isPrivate
-                            ? [Color(hex: "#2C3245").opacity(0.6), Color(hex: "#181C26").opacity(0.9)]
-                            : [Color(hex: "#3B1F30").opacity(0.85), Color(hex: "#5A6C7A").opacity(0.75)],
+                            ? [Color(avengerHex: "#2C3245").opacity(0.6), Color(avengerHex: "#181C26").opacity(0.9)]
+                            : [Color(avengerHex: "#3B1F30").opacity(0.85), Color(avengerHex: "#5A6C7A").opacity(0.75)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -817,8 +817,8 @@ struct StartPageWallpaper: View {
                 .fill(
                     LinearGradient(
                         colors: isPrivate
-                            ? [Color(hex: "#202533").opacity(0.8), Color(hex: "#11131B")]
-                            : [Color(hex: "#596978").opacity(0.8), Color(hex: "#67798A").opacity(0.6)],
+                            ? [Color(avengerHex: "#202533").opacity(0.8), Color(avengerHex: "#11131B")]
+                            : [Color(avengerHex: "#596978").opacity(0.8), Color(avengerHex: "#67798A").opacity(0.6)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -831,8 +831,8 @@ struct StartPageWallpaper: View {
 
 // MARK: - Favicon Tile View
 
-struct FavoriteTileIcon: View {
-    let item: FavoriteItem
+private struct AvengerFavoriteTile: View {
+    let item: AvengerFavorite
     var size: CGFloat = 68
 
     private var faviconURL: URL? {
@@ -843,7 +843,7 @@ struct FavoriteTileIcon: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(Color(hex: item.colorHex))
+                .fill(Color(avengerHex: item.colorHex))
 
             if let url = faviconURL {
                 AsyncImage(url: url) { phase in
@@ -877,10 +877,10 @@ struct FavoriteTileIcon: View {
     }
 }
 
-// MARK: - Start Page View (Pic 2: 4-Segment Bar, Adaptive Dark Card, Favorites, Bookmarks, Reading List, History)
+// MARK: - Start Page View
 
-struct StartPageView: View {
-    @ObservedObject var vm: BrowserViewModel
+private struct AvengerStartPageView: View {
+    @ObservedObject var vm: AvengerBrowserStore
     var onOpenURL: (String) -> Void
     var onAddFavoriteTap: () -> Void
 
@@ -890,12 +890,12 @@ struct StartPageView: View {
 
     var body: some View {
         ZStack {
-            StartPageWallpaper(isPrivate: vm.isPrivateMode)
+            AvengerStartWallpaper(isPrivate: vm.isPrivateMode)
 
             VStack(spacing: 0) {
-                // Top Floating 4-Icon Segmented Pill (Pic 2)
+                // Top Floating 4-Icon Segmented Pill
                 HStack(spacing: 0) {
-                    ForEach(StartPageSection.allCases, id: \.self) { section in
+                    ForEach(AvengerStartSection.allCases, id: \.self) { section in
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                                 vm.startPageSection = section
@@ -914,7 +914,7 @@ struct StartPageView: View {
                     }
                 }
                 .padding(4)
-                .liquidGlassCapsule()
+                .avengerGlassCapsule()
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 14)
@@ -940,14 +940,12 @@ struct StartPageView: View {
         }
     }
 
-    // MARK: 1. Start Page / Favorites (Pic 2)
     private var favoritesSectionView: some View {
         VStack(alignment: .leading, spacing: 22) {
             if vm.showWhatsNewCard {
                 whatsNewAdaptiveDarkCard
             }
 
-            // Favorites Header + Show Less / Show More
             HStack {
                 Text(vm.isPrivateMode ? "Private Favorites" : "Favorites")
                     .font(.system(size: 22, weight: .bold))
@@ -987,7 +985,7 @@ struct StartPageView: View {
                         onOpenURL(item.url)
                     } label: {
                         VStack(spacing: 7) {
-                            FavoriteTileIcon(item: item, size: 68)
+                            AvengerFavoriteTile(item: item, size: 68)
                             Text(item.title)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.white)
@@ -1074,7 +1072,6 @@ struct StartPageView: View {
         }
     }
 
-    // MARK: 2. Bookmarks List
     private var bookmarksSectionView: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -1090,7 +1087,7 @@ struct StartPageView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .liquidGlassCapsule()
+                        .avengerGlassCapsule()
                 }
             }
 
@@ -1100,7 +1097,7 @@ struct StartPageView: View {
                 } else {
                     ForEach(vm.favorites) { item in
                         HStack(spacing: 12) {
-                            FavoriteTileIcon(item: item, size: 36)
+                            AvengerFavoriteTile(item: item, size: 36)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.title)
                                     .font(.system(size: 15, weight: .semibold))
@@ -1130,7 +1127,6 @@ struct StartPageView: View {
         }
     }
 
-    // MARK: 3. Reading List
     private var readingListSectionView: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Reading List")
@@ -1178,7 +1174,6 @@ struct StartPageView: View {
         }
     }
 
-    // MARK: 4. History
     private var historySectionView: some View {
         let filtered = historySearch.isEmpty
             ? vm.history
@@ -1202,12 +1197,11 @@ struct StartPageView: View {
                             .foregroundColor(.red.opacity(0.9))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .liquidGlassCapsule()
+                            .avengerGlassCapsule()
                     }
                 }
             }
 
-            // Search History Field
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(.white.opacity(0.7))
@@ -1222,7 +1216,7 @@ struct StartPageView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .liquidGlassCapsule(darkTint: true)
+            .avengerGlassCapsule(darkTint: true)
 
             glassListContainer {
                 if filtered.isEmpty {
@@ -1284,16 +1278,16 @@ struct StartPageView: View {
     }
 }
 
-// MARK: - Tab Switcher Overlay (Pic 1 Exact Layout)
+// MARK: - Tab Switcher Overlay
 
-struct TabSwitcherView: View {
-    @ObservedObject var vm: BrowserViewModel
+private struct AvengerTabSwitcherView: View {
+    @ObservedObject var vm: AvengerBrowserStore
     @Binding var isPresented: Bool
 
     @State private var isSearchingTabs: Bool = false
     @State private var tabSearchText: String = ""
 
-    private var filteredTabs: [BrowserTab] {
+    private var filteredTabs: [AvengerTab] {
         let source = vm.currentTabs
         guard !tabSearchText.isEmpty else { return source }
         return source.filter {
@@ -1305,14 +1299,14 @@ struct TabSwitcherView: View {
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [Color(hex: "#2D3642"), Color(hex: "#181E25"), Color(hex: "#1C242D")],
+                colors: [Color(avengerHex: "#2D3642"), Color(avengerHex: "#181E25"), Color(avengerHex: "#1C242D")],
                 startPoint: .top,
                 endPoint: .bottom
             )
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Top Bar (Pic 1: Left Search Circle, Right More Circle)
+                // Top Bar
                 HStack(spacing: 12) {
                     if isSearchingTabs {
                         HStack(spacing: 8) {
@@ -1332,7 +1326,7 @@ struct TabSwitcherView: View {
                         }
                         .padding(.horizontal, 14)
                         .frame(height: 46)
-                        .liquidGlassCapsule()
+                        .avengerGlassCapsule()
                     } else {
                         Button {
                             withAnimation { isSearchingTabs = true }
@@ -1341,7 +1335,7 @@ struct TabSwitcherView: View {
                                 .font(.system(size: 20, weight: .semibold))
                                 .foregroundColor(.white)
                                 .frame(width: 46, height: 46)
-                                .liquidGlassCircle()
+                                .avengerGlassCircle()
                         }
 
                         Spacer()
@@ -1375,16 +1369,16 @@ struct TabSwitcherView: View {
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 46, height: 46)
-                            .liquidGlassCircle()
+                            .avengerGlassCircle()
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
 
-                // Center Tab Cards (Single centered preview card like Pic 1 when 1 tab, 2-column grid when multiple)
+                // Center Tab Cards
                 ScrollView(showsIndicators: false) {
                     if filteredTabs.count == 1, let singleTab = filteredTabs.first {
-                        TabPreviewCard(
+                        AvengerTabPreviewCard(
                             tab: singleTab,
                             vm: vm,
                             isSelected: singleTab.id == vm.activeTab.id,
@@ -1402,7 +1396,7 @@ struct TabSwitcherView: View {
                     } else {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 22) {
                             ForEach(filteredTabs) { tab in
-                                TabPreviewCard(
+                                AvengerTabPreviewCard(
                                     tab: tab,
                                     vm: vm,
                                     isSelected: tab.id == vm.activeTab.id,
@@ -1423,7 +1417,7 @@ struct TabSwitcherView: View {
                 }
                 .padding(.bottom, 16)
 
-                // Bottom Bar (Pic 1: [+]  [ Private | Start Page ]  [✓])
+                // Bottom Bar: [+]  [ Private | Start Page ]  [✓]
                 HStack(spacing: 12) {
                     Button {
                         vm.createNewTab()
@@ -1435,10 +1429,9 @@ struct TabSwitcherView: View {
                             .font(.system(size: 22, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 50, height: 50)
-                            .liquidGlassCircle()
+                            .avengerGlassCircle()
                     }
 
-                    // Private | Start Page Segmented Pill
                     HStack(spacing: 0) {
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -1473,9 +1466,8 @@ struct TabSwitcherView: View {
                         }
                     }
                     .padding(4)
-                    .liquidGlassCapsule(darkTint: true)
+                    .avengerGlassCapsule(darkTint: true)
 
-                    // Done Checkmark Circle (Blue like Pic 1)
                     Button {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                             isPresented = false
@@ -1496,9 +1488,9 @@ struct TabSwitcherView: View {
     }
 }
 
-struct TabPreviewCard: View {
-    @ObservedObject var tab: BrowserTab
-    @ObservedObject var vm: BrowserViewModel
+private struct AvengerTabPreviewCard: View {
+    @ObservedObject var tab: AvengerTab
+    @ObservedObject var vm: AvengerBrowserStore
     let isSelected: Bool
     let isSingleCard: Bool
     let onSelect: () -> Void
@@ -1516,7 +1508,7 @@ struct TabPreviewCard: View {
                             .scaledToFill()
                     } else {
                         ZStack {
-                            Color(hex: "#1C2128")
+                            Color(avengerHex: "#1C2128")
                             VStack(spacing: 8) {
                                 Image(systemName: "globe")
                                     .font(.system(size: 30))
@@ -1546,7 +1538,6 @@ struct TabPreviewCard: View {
             }
             .onTapGesture(perform: onSelect)
 
-            // Tab Label underneath card (Pic 1: grid icon + "Start Page")
             HStack(spacing: 6) {
                 Image(systemName: tab.isStartPage ? "square.grid.3x3.fill" : "globe")
                     .font(.system(size: 13))
@@ -1561,7 +1552,7 @@ struct TabPreviewCard: View {
 
     private var miniStartPagePreview: some View {
         ZStack {
-            StartPageWallpaper(isPrivate: tab.isPrivate)
+            AvengerStartWallpaper(isPrivate: tab.isPrivate)
             VStack(alignment: .leading, spacing: 10) {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.black.opacity(0.35))
@@ -1583,7 +1574,7 @@ struct TabPreviewCard: View {
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 8) {
                     ForEach(vm.favorites.prefix(8)) { fav in
-                        FavoriteTileIcon(item: fav, size: isSingleCard ? 46 : 28)
+                        AvengerFavoriteTile(item: fav, size: isSingleCard ? 46 : 28)
                     }
                 }
                 Spacer(minLength: 0)
@@ -1595,14 +1586,14 @@ struct TabPreviewCard: View {
 
 // MARK: - Add Favorite Sheet
 
-struct AddFavoriteSheet: View {
+private struct AvengerAddFavoriteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var title: String
     @State var url: String
     var onSave: (String, String) -> Void
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Form {
                 Section(header: Text("Favorite Details")) {
                     TextField("Name (e.g. GitHub)", text: $title)
@@ -1633,8 +1624,8 @@ struct AddFavoriteSheet: View {
 // MARK: - Main ContentView
 
 struct ContentView: View {
-    @StateObject private var vm = BrowserViewModel()
-    @StateObject private var keyboard = KeyboardObserver()
+    @StateObject private var vm = AvengerBrowserStore()
+    @StateObject private var keyboard = AvengerKeyboardObserver()
 
     @State private var addressText: String = ""
     @State private var isAddressBarFocused: Bool = false
@@ -1642,10 +1633,6 @@ struct ContentView: View {
     @State private var showAddFavoriteSheet: Bool = false
     @State private var showShareSheet: Bool = false
 
-    /// Pic 3 behavior:
-    /// When user is on a webpage and typing inside a web form (keyboard active, URL bar NOT focused)
-    /// OR scrolling down, the bottom bar crops into a small floating pill showing only the domain.
-    /// It activates ONLY when explicitly tapped.
     private var shouldShowCompactPill: Bool {
         guard !vm.activeTab.isStartPage else { return false }
         guard !isAddressBarFocused else { return false }
@@ -1657,14 +1644,14 @@ struct ContentView: View {
             // Layer 1: Active Webpage or Start Page
             Group {
                 if vm.activeTab.isStartPage {
-                    StartPageView(
+                    AvengerStartPageView(
                         vm: vm,
                         onOpenURL: { openURL($0) },
                         onAddFavoriteTap: { showAddFavoriteSheet = true }
                     )
                 } else {
                     ZStack(alignment: .top) {
-                        WebViewContainer(webView: vm.activeTab.webView)
+                        AvengerWebViewContainer(webView: vm.activeTab.webView)
                             .ignoresSafeArea(.keyboard, edges: .bottom)
 
                         if vm.activeTab.isLoading {
@@ -1676,7 +1663,7 @@ struct ContentView: View {
                 }
             }
 
-            // Layer 2: Bottom Floating Navigation / Compact Pill (Floats above keyboard automatically)
+            // Layer 2: Floating Navigation Bar / Cropped Compact Pill
             if !showTabSwitcher {
                 VStack {
                     Spacer()
@@ -1696,16 +1683,16 @@ struct ContentView: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: isAddressBarFocused)
             }
 
-            // Layer 3: Tab Switcher (Pic 1)
+            // Layer 3: Tab Switcher
             if showTabSwitcher {
-                TabSwitcherView(vm: vm, isPresented: $showTabSwitcher)
+                AvengerTabSwitcherView(vm: vm, isPresented: $showTabSwitcher)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     .zIndex(10)
             }
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showAddFavoriteSheet) {
-            AddFavoriteSheet(
+            AvengerAddFavoriteSheet(
                 title: vm.activeTab.isStartPage ? "" : vm.activeTab.title,
                 url: vm.activeTab.isStartPage ? "" : vm.activeTab.urlString
             ) { title, url in
@@ -1714,15 +1701,14 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showShareSheet) {
             if let url = URL(string: vm.activeTab.urlString) {
-                ShareSheet(items: [url])
+                AvengerShareSheet(items: [url])
             }
         }
     }
 
-    // MARK: Compact Cropped Domain Pill (Pic 3)
+    // MARK: Compact Cropped Domain Pill
     private var compactDomainPill: some View {
         Button {
-            // Acts ONLY when user explicitly taps the pill
             vm.activeTab.isScrolledCompact = false
             addressText = vm.activeTab.urlString
             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -1735,16 +1721,15 @@ struct ContentView: View {
                 .lineLimit(1)
                 .padding(.horizontal, 18)
                 .frame(height: 36)
-                .liquidGlassCapsule(darkTint: true)
+                .avengerGlassCapsule(darkTint: true)
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: Full Floating Liquid Glass Bottom Bar (Pic 2)
+    // MARK: Full Floating Liquid Glass Bottom Bar
     private var expandedBottomBar: some View {
         HStack(spacing: 10) {
             if !isAddressBarFocused {
-                // Left Circular Glass Back Button
                 Button {
                     vm.activeTab.goBackOrHome()
                 } label: {
@@ -1752,19 +1737,18 @@ struct ContentView: View {
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(vm.activeTab.isStartPage ? .white.opacity(0.35) : .white)
                         .frame(width: 48, height: 48)
-                        .liquidGlassCircle(darkTint: !vm.activeTab.isStartPage)
+                        .avengerGlassCircle(darkTint: !vm.activeTab.isStartPage)
                 }
                 .disabled(vm.activeTab.isStartPage)
             }
 
-            // Center Floating Glass Address / Search Pill
             HStack(spacing: 8) {
                 if isAddressBarFocused {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(.white.opacity(0.75))
 
-                    AddressTextField(
+                    AvengerAddressField(
                         text: $addressText,
                         isFocused: $isAddressBarFocused,
                         placeholder: "Search or enter website name",
@@ -1783,7 +1767,6 @@ struct ContentView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        // Page Menu (•••) inside left of pill for Home, Forward, Favorites, Dark Mode, Desktop Mode
                         pageOptionsMenu
 
                         Text(vm.activeTab.displayHost.isEmpty ? vm.activeTab.urlString : vm.activeTab.displayHost)
@@ -1809,7 +1792,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 48)
-            .liquidGlassCapsule(darkTint: !vm.activeTab.isStartPage || isAddressBarFocused)
+            .avengerGlassCapsule(darkTint: !vm.activeTab.isStartPage || isAddressBarFocused)
             .contentShape(Capsule())
             .onTapGesture {
                 if !isAddressBarFocused {
@@ -1826,10 +1809,9 @@ struct ContentView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 48, height: 48)
-                        .liquidGlassCircle(darkTint: true)
+                        .avengerGlassCircle(darkTint: true)
                 }
             } else {
-                // Right Circular Glass Tabs Switcher Button (Pic 2)
                 Button {
                     vm.activeTab.captureSnapshot()
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
@@ -1848,13 +1830,13 @@ struct ContentView: View {
                         }
                     }
                     .frame(width: 48, height: 48)
-                    .liquidGlassCircle(darkTint: !vm.activeTab.isStartPage)
+                    .avengerGlassCircle(darkTint: !vm.activeTab.isStartPage)
                 }
             }
         }
     }
 
-    // MARK: Page Options Menu (Quick Access to All Browser Features)
+    // MARK: Page Options Menu
     private var pageOptionsMenu: some View {
         Menu {
             Button {
