@@ -1,41 +1,173 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 @MainActor
-final class BrowserViewModel: ObservableObject {
-    @Published var urlString: String = "https://www.google.com"
+final class BrowserTab: ObservableObject, Identifiable {
+    static let homeURLString = "https://www.google.com"
+
+    let id = UUID()
+    let webView: WKWebView
+
+    @Published var urlString: String = BrowserTab.homeURLString
+    @Published var title: String = "Google"
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var progress: Double = 0.0
     @Published var isLoading: Bool = false
+    @Published var snapshot: UIImage?
 
-    weak var webView: WKWebView?
+    private let navigationDelegate: TabNavigationDelegate
+    private var observations: [NSKeyValueObservation] = []
+
+    init(initialURL: URL? = nil, onOpenNewTab: @escaping (URL) -> Void) {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.websiteDataStore = .default()
+
+        // Inject desktop stealth script before any website JS runs
+        // Keep zero WKScriptMessageHandlers so window.webkit.messageHandlers stays hidden
+        let userScript = WKUserScript(
+            source: DesktopStealthScript.script,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        config.userContentController.addUserScript(userScript)
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = DesktopStealthScript.macOSSafariUserAgent
+        webView.allowsBackForwardNavigationGestures = true
+        self.webView = webView
+
+        let delegate = TabNavigationDelegate(onOpenNewTab: onOpenNewTab)
+        self.navigationDelegate = delegate
+        webView.navigationDelegate = delegate
+        webView.uiDelegate = delegate
+
+        observeWebView()
+
+        if let startURL = initialURL {
+            load(input: startURL.absoluteString)
+        } else {
+            goHome()
+        }
+    }
+
+    private func observeWebView() {
+        observations = [
+            webView.observe(\.canGoBack, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoBack = wv.canGoBack }
+            },
+            webView.observe(\.canGoForward, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoForward = wv.canGoForward }
+            },
+            webView.observe(\.estimatedProgress, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in self?.progress = wv.estimatedProgress }
+            },
+            webView.observe(\.isLoading, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in self?.isLoading = wv.isLoading }
+            },
+            webView.observe(\.title, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in
+                    let pageTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !pageTitle.isEmpty {
+                        self?.title = pageTitle
+                    } else if let host = wv.url?.host {
+                        self?.title = host
+                    }
+                }
+            },
+            webView.observe(\.url, options: .new) { [weak self] wv, _ in
+                Task { @MainActor in
+                    if let current = wv.url?.absoluteString {
+                        self?.urlString = current
+                    }
+                }
+            }
+        ]
+    }
 
     func load(input: String) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let targetString: String
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            targetString = trimmed
-        } else if trimmed.contains(".") && !trimmed.contains(" ") {
-            targetString = "https://\(trimmed)"
-        } else {
-            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            targetString = "https://www.google.com/search?q=\(encoded)"
-        }
+        guard let resolvedURL = Self.resolveURLOrSearch(trimmed) else { return }
+        let desktopURL = Self.rewriteMobileHost(resolvedURL) ?? resolvedURL
+        urlString = desktopURL.absoluteString
+        webView.load(URLRequest(url: desktopURL))
+    }
 
-        if let url = URL(string: targetString) {
-            let desktopURL = rewriteMobileHost(url) ?? url
-            webView?.load(URLRequest(url: desktopURL))
+    func goHome() {
+        load(input: Self.homeURLString)
+    }
+
+    func goBack() {
+        if webView.canGoBack { webView.goBack() }
+    }
+
+    func goForward() {
+        if webView.canGoForward { webView.goForward() }
+    }
+
+    func reloadOrStop() {
+        if isLoading {
+            webView.stopLoading()
+        } else {
+            webView.reload()
         }
     }
 
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
+    func captureSnapshot() {
+        guard webView.bounds.width > 0, webView.bounds.height > 0 else { return }
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = 360
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            guard let image else { return }
+            Task { @MainActor in
+                self?.snapshot = image
+            }
+        }
+    }
 
-    func rewriteMobileHost(_ url: URL) -> URL? {
+    // Routes valid links/domains directly to the webpage; searches everything else on Google
+    static func resolveURLOrSearch(_ input: String) -> URL? {
+        let lower = input.lowercased()
+
+        // 1. Explicit http:// or https:// URL
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: input)
+        }
+
+        // 2. Plain text with spaces -> always Google Search
+        if input.contains(" ") {
+            return googleSearchURL(for: input)
+        }
+
+        // 3. localhost or IPv4 address (e.g. 192.168.1.1:8080)
+        let localOrIPPattern = #"^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(/.*)?$"#
+        if lower.range(of: localOrIPPattern, options: .regularExpression) != nil {
+            return URL(string: "http://\(input)")
+        }
+
+        // 4. Domain name with valid TLD (e.g. youtube.com, github.com/user, bbc.co.uk)
+        let domainPattern = #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(:\d+)?(/.*)?$"#
+        if lower.range(of: domainPattern, options: .regularExpression) != nil {
+            return URL(string: "https://\(input)")
+        }
+
+        // 5. Single words or non-URLs -> Google Search
+        return googleSearchURL(for: input)
+    }
+
+    static func googleSearchURL(for query: String) -> URL? {
+        var components = URLComponents(string: "https://www.google.com/search")
+        components?.queryItems = [URLQueryItem(name: "q", value: query)]
+        return components?.url
+    }
+
+    static func rewriteMobileHost(_ url: URL) -> URL? {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let host = components.host?.lowercased() else { return nil }
 
@@ -50,125 +182,147 @@ final class BrowserViewModel: ObservableObject {
     }
 }
 
-struct DesktopWebView: UIViewRepresentable {
-    @ObservedObject var viewModel: BrowserViewModel
+final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private let onOpenNewTab: (URL) -> Void
+    private var lastRewrittenHost: String?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(viewModel: viewModel)
+    init(onOpenNewTab: @escaping (URL) -> Void) {
+        self.onOpenNewTab = onOpenNewTab
     }
 
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        preferences.preferredContentMode = .desktop
 
-        // 1. Force desktop layout natively
-        config.defaultWebpagePreferences.preferredContentMode = .desktop
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.websiteDataStore = .default()
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased() else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
 
-        // 2. Inject stealth script before any page JS runs (main frame + iframes)
-        // IMPORTANT: Do NOT add any WKScriptMessageHandler here, or window.webkit.messageHandlers will leak WKWebView
-        let userScript = WKUserScript(
-            source: DesktopStealthScript.script,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        config.userContentController.addUserScript(userScript)
+        // Block mobile app deep-link schemes (youtube://, instagram://, etc.)
+        guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
 
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = DesktopStealthScript.macOSSafariUserAgent
-        webView.allowsBackForwardNavigationGestures = true
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
+        if navigationAction.targetFrame?.isMainFrame == true,
+           let host = url.host?.lowercased(),
+           lastRewrittenHost != host,
+           let desktopURL = BrowserTab.rewriteMobileHost(url) {
+            lastRewrittenHost = host
+            webView.load(URLRequest(url: desktopURL))
+            decisionHandler(.cancel, preferences)
+            return
+        }
 
-        viewModel.webView = webView
-        context.coordinator.observe(webView: webView)
-
-        viewModel.load(input: viewModel.urlString)
-        return webView
+        decisionHandler(.allow, preferences)
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let viewModel: BrowserViewModel
-        private var observations: [NSKeyValueObservation] = []
-        private var lastRewrittenHost: String?
-
-        init(viewModel: BrowserViewModel) {
-            self.viewModel = viewModel
-        }
-
-        func observe(webView: WKWebView) {
-            observations = [
-                webView.observe(\.canGoBack, options: .new) { [weak self] wv, _ in
-                    Task { @MainActor in self?.viewModel.canGoBack = wv.canGoBack }
-                },
-                webView.observe(\.canGoForward, options: .new) { [weak self] wv, _ in
-                    Task { @MainActor in self?.viewModel.canGoForward = wv.canGoForward }
-                },
-                webView.observe(\.estimatedProgress, options: .new) { [weak self] wv, _ in
-                    Task { @MainActor in self?.viewModel.progress = wv.estimatedProgress }
-                },
-                webView.observe(\.isLoading, options: .new) { [weak self] wv, _ in
-                    Task { @MainActor in self?.viewModel.isLoading = wv.isLoading }
-                },
-                webView.observe(\.url, options: .new) { [weak self] wv, _ in
-                    Task { @MainActor in
-                        if let current = wv.url?.absoluteString {
-                            self?.viewModel.urlString = current
-                        }
-                    }
-                }
-            ]
-        }
-
-        // Enforce desktop mode and block mobile app redirects on every navigation
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            preferences: WKWebpagePreferences,
-            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
-        ) {
-            preferences.preferredContentMode = .desktop
-
-            guard let url = navigationAction.request.url,
-                  let scheme = url.scheme?.lowercased() else {
-                decisionHandler(.cancel, preferences)
-                return
+    // Open target="_blank" links in a new desktop tab
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            Task { @MainActor in
+                self.onOpenNewTab(url)
             }
-
-            // Block custom URL schemes (youtube://, instagram://, etc.) that try to kick out to native apps
-            guard scheme == "http" || scheme == "https" else {
-                decisionHandler(.cancel, preferences)
-                return
-            }
-
-            // Rewrite m. / mobile. subdomains once per host to avoid redirect loops
-            if navigationAction.targetFrame?.isMainFrame == true,
-               let host = url.host?.lowercased(),
-               lastRewrittenHost != host,
-               let desktopURL = viewModel.rewriteMobileHost(url) {
-                lastRewrittenHost = host
-                webView.load(URLRequest(url: desktopURL))
-                decisionHandler(.cancel, preferences)
-                return
-            }
-
-            decisionHandler(.allow, preferences)
         }
+        return nil
+    }
+}
 
-        // Keep target="_blank" popups inside the same desktop WebView
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
-            }
-            return nil
+@MainActor
+final class TabManager: ObservableObject {
+    @Published var tabs: [BrowserTab] = []
+    @Published var activeTabID: UUID = UUID()
+
+    var activeTab: BrowserTab {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    init() {
+        let first = createTab(url: nil)
+        tabs = [first]
+        activeTabID = first.id
+    }
+
+    private func createTab(url: URL?) -> BrowserTab {
+        BrowserTab(initialURL: url) { [weak self] newURL in
+            self?.openNewTab(url: newURL)
         }
+    }
+
+    func openNewTab(url: URL? = nil) {
+        activeTab.captureSnapshot()
+        let newTab = createTab(url: url)
+        tabs.append(newTab)
+        activeTabID = newTab.id
+    }
+
+    func selectTab(_ tab: BrowserTab) {
+        if activeTabID != tab.id {
+            activeTab.captureSnapshot()
+            activeTabID = tab.id
+        }
+    }
+
+    func closeTab(_ tab: BrowserTab) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        tab.webView.stopLoading()
+        tabs.remove(at: index)
+
+        if tabs.isEmpty {
+            let fresh = createTab(url: nil)
+            tabs = [fresh]
+            activeTabID = fresh.id
+        } else if activeTabID == tab.id {
+            let nextIndex = max(0, min(index, tabs.count - 1))
+            activeTabID = tabs[nextIndex].id
+        }
+    }
+
+    func closeAllTabs() {
+        tabs.forEach { $0.webView.stopLoading() }
+        let fresh = createTab(url: nil)
+        tabs = [fresh]
+        activeTabID = fresh.id
+    }
+}
+
+struct WebViewContainer: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .systemBackground
+        embed(webView, in: container)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if uiView.subviews.first !== webView {
+            uiView.subviews.forEach { $0.removeFromSuperview() }
+            embed(webView, in: uiView)
+        }
+    }
+
+    private func embed(_ webView: WKWebView, in container: UIView) {
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
     }
 }
