@@ -2116,8 +2116,23 @@ struct ContentView: View {
     @StateObject private var kb = AvengerKeyboardObserver()
     @StateObject private var dl = AvengerDownloadManager()
 
-    @State private var addr = "", focused = false, showTabs = false, showAddFav = false, showShare = false, showDownloads = false, showSettings = false
-    @State private var expFile: AvengerExportURL?, playFile: AvengerExportURL?
+        @State private var addr = ""
+    @State private var focused = false
+    @State private var showTabs = false
+    @State private var showAddFav = false
+    @State private var showShare = false
+    @State private var showDownloads = false
+    @State private var showSettings = false
+    @State private var expFile: AvengerExportURL?
+    @State private var playFile: AvengerExportURL?
+
+    private var downloadCompleteBinding: Binding<Bool> {
+        Binding(
+            get: { dl.promptSaveItem != nil },
+            set: { if !$0 { dl.promptSaveItem = nil } }
+        )
+    }
+
 
     private var compactPill: Bool { !vm.activeTab.isStartPage && !focused && (kb.isVisible || vm.activeTab.isScrolledCompact) }
 
@@ -2176,7 +2191,7 @@ struct ContentView: View {
         .sheet(isPresented: $showDownloads) { AvengerDownloadsSheet(dl: dl, onOpenSource: { openURL($0) }) }
         .sheet(item: $expFile) { AvengerFileExportPicker(url: $0.url) }
         .sheet(item: $playFile) { AvengerPlayerSheet(url: $0.url) }
-        .alert("Download Complete", isPresented: Binding(get: { dl.promptSaveItem != nil }, set: { if !$0 { dl.promptSaveItem = nil } })) {
+        .alert("Download Complete", isPresented: downloadCompleteBinding) {
             if let item = dl.promptSaveItem {
                 Button("Save to Files") { let u = dl.fileURL(for: item); dl.promptSaveItem = nil; showDownloads = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { expFile = AvengerExportURL(url: u) } }
                 Button("Play Video") { let u = dl.fileURL(for: item); dl.promptSaveItem = nil; showDownloads = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { playFile = AvengerExportURL(url: u) } }
