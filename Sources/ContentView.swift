@@ -2047,7 +2047,7 @@ private struct AvengerTabSwitcher: View {
     @ObservedObject var vm: AvengerBrowserStore
     @Binding var isPresented: Bool
     var onDownloads: () -> Void, onSettings: () -> Void
-    @State private var searching = false, q = ""
+    @State private var searching = false @State private var q = ""
     private var tabs: [AvengerTab] { q.isEmpty ? vm.currentTabs : vm.currentTabs.filter { $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q) } }
 
     var body: some View {
