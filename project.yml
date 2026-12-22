@@ -15,7 +15,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: Avenger Browser
+        CFBundleDisplayName: Jarvis Browser
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -32,6 +32,7 @@ targets:
           NSAllowsArbitraryLoads: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryAddUsageDescription: "Jarvis Browser needs permission to save downloaded pictures and full webpage screenshots to your Photos gallery."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.desktopbrowser.app
