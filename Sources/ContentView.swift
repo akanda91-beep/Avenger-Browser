@@ -2047,7 +2047,8 @@ private struct AvengerTabSwitcher: View {
     @ObservedObject var vm: AvengerBrowserStore
     @Binding var isPresented: Bool
     var onDownloads: () -> Void, onSettings: () -> Void
-    @State private var searching = false @State private var q = ""
+    @State private var searching = false 
+    @State private var q = ""
     private var tabs: [AvengerTab] { q.isEmpty ? vm.currentTabs : vm.currentTabs.filter { $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q) } }
 
     var body: some View {
@@ -2116,7 +2117,7 @@ struct ContentView: View {
     @StateObject private var kb = AvengerKeyboardObserver()
     @StateObject private var dl = AvengerDownloadManager()
 
-        @State private var addr = ""
+    @State private var addr = ""
     @State private var focused = false
     @State private var showTabs = false
     @State private var showAddFav = false
