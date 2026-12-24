@@ -1576,13 +1576,9 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString); self.onToast?("Download started") }
     }
     func webView(_ wv: WKWebView, didFinish nav: WKNavigation!) {
-        if !isMobile { wv.evaluateJavaScript(AvScripts.desktopJS, completionHandler: nil) }
-        wv.evaluateJavaScript(AvScripts.fullscreenJS, completionHandler: nil)
-        wv.evaluateJavaScript(AvScripts.universalDLJS, completionHandler: nil)
-        if isPopBlock { wv.evaluateJavaScript(AvScripts.popUpJS, completionHandler: nil) }
-        if isAdBlock { wv.evaluateJavaScript(AvScripts.adBlockJS, completionHandler: nil) }
-        wv.evaluateJavaScript(AvScripts.videoOverlayJS, completionHandler: nil)
-        if isDark { wv.evaluateJavaScript(AvScripts.darkOnJS, completionHandler: nil) }
+        if let u = wv.url, !AvAdBlockerEngine.isCaptchaURL(u), isDark {
+            wv.evaluateJavaScript(AvScripts.darkOnJS, completionHandler: nil)
+        }
         guard !isPrivate, !isStartPage, let u = wv.url?.absoluteString else { return }
         onHistory?((wv.title ?? "").isEmpty ? displayHost : (wv.title ?? displayHost), u)
     }
@@ -1791,7 +1787,115 @@ private struct AvQuickLookSheet: UIViewControllerRepresentable {
         @objc func close() { nav?.dismiss(animated: true) }
     }
 }
-private struct AvPlayerSheet: UIViewControllerRepresentable {
+#if canImport(VLCKitSPM)
+private final class AvVLCModel: ObservableObject {
+    let player = VLCMediaPlayer()
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var hasError = false
+    @Published var position: Double = 0
+    @Published var currentText = "00:00"
+    @Published var totalText = "--:--"
+    @Published var rate: Float = 1.0
+    private var timer: AnyCancellable?
+    private var isScrubbing = false
+    private var started = false
+
+    func start(url: URL, drawable: UIView) {
+        guard !started else { return }
+        started = true
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player.drawable = drawable
+        player.media = VLCMedia(url: url)
+        player.play()
+        timer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.tick() }
+    }
+    private func tick() {
+        let st = player.state
+        isPlaying = player.isPlaying
+        isBuffering = (st == .opening || st == .buffering)
+        hasError = (st == .error)
+        if !isScrubbing { position = Double(max(0, min(1, player.position))) }
+        let ct: VLCTime? = player.time
+        if let s = ct?.stringValue, !s.isEmpty { currentText = s }
+        let len: VLCTime? = player.media?.length
+        if let l = len?.stringValue, !l.isEmpty, l != "--:--" { totalText = l }
+    }
+    func togglePlay() { if player.isPlaying { player.pause() } else { player.play() }; isPlaying = player.isPlaying }
+    func skip(_ sec: Int32) { if sec >= 0 { player.jumpForward(sec) } else { player.jumpBackward(-sec) } }
+    func setScrubbing(_ active: Bool) { isScrubbing = active; if !active { player.position = Float(max(0, min(1, position))) } }
+    func cycleRate() {
+        let r: [Float] = [1.0, 1.25, 1.5, 2.0]
+        let n = r.firstIndex(of: rate).map { r[($0 + 1) % r.count] } ?? 1.0
+        rate = n; player.rate = n
+    }
+    func stop() { timer?.cancel(); timer = nil; player.stop(); player.drawable = nil }
+}
+
+private struct AvVLCDrawable: UIViewRepresentable {
+    let model: AvVLCModel
+    let url: URL
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(); v.backgroundColor = .black
+        DispatchQueue.main.async { model.start(url: url, drawable: v) }
+        return v
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
+private struct AvVLCPlayerView: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var model = AvVLCModel()
+    @State private var showControls = true
+    @State private var shareItem: AvExportURL?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            AvVLCDrawable(model: model, url: url).ignoresSafeArea().contentShape(Rectangle())
+                .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() } }
+            if model.isBuffering && !model.hasError { ProgressView().tint(.white).scaleEffect(1.3) }
+            if model.hasError {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundColor(.orange)
+                    Text("Could not decode this video.").font(.headline).foregroundColor(.white)
+                    Button("Share / Open Externally") { shareItem = AvExportURL(url: url) }.buttonStyle(.borderedProminent)
+                }.padding()
+            }
+            if showControls {
+                VStack {
+                    HStack(spacing: 10) {
+                        Button { dismiss() } label: { Image(systemName: "xmark").font(.headline).foregroundColor(.white).frame(width: 40, height: 40).background(Circle().fill(.black.opacity(0.55))) }
+                        Text(url.lastPathComponent).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1)
+                        Spacer()
+                        Button { model.cycleRate() } label: { Text(String(format: "%.2gx", model.rate)).font(.caption.bold()).foregroundColor(.white).padding(.horizontal, 10).padding(.vertical, 6).background(Capsule().fill(.black.opacity(0.55))) }
+                        Button { shareItem = AvExportURL(url: url) } label: { Image(systemName: "square.and.arrow.up").font(.subheadline.bold()).foregroundColor(.white).frame(width: 36, height: 36).background(Circle().fill(.black.opacity(0.55))) }
+                    }.padding()
+                    Spacer()
+                    VStack(spacing: 10) {
+                        HStack(spacing: 36) {
+                            Button { model.skip(-10) } label: { Image(systemName: "gobackward.10").font(.title).foregroundColor(.white) }
+                            Button { model.togglePlay() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.largeTitle).foregroundColor(.white) }
+                            Button { model.skip(10) } label: { Image(systemName: "goforward.10").font(.title).foregroundColor(.white) }
+                        }
+                        HStack(spacing: 10) {
+                            Text(model.currentText).font(.caption2.monospacedDigit()).foregroundColor(.white)
+                            Slider(value: $model.position, in: 0...1, onEditingChanged: { model.setScrubbing($0) }).tint(.blue)
+                            Text(model.totalText).font(.caption2.monospacedDigit()).foregroundColor(.white)
+                        }
+                    }.padding().background(LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom))
+                }
+            }
+        }
+        .onDisappear { model.stop() }
+        .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
+    }
+}
+#endif
+
+private struct AvAVPlayerSheet: UIViewControllerRepresentable {
     let url: URL
     final class Coord { var srv: AvLocalTSServer?; deinit { srv?.stop() } }
     func makeCoordinator() -> Coord { Coord() }
@@ -1805,6 +1909,35 @@ private struct AvPlayerSheet: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {}
     static func dismantleUIViewController(_ vc: AVPlayerViewController, coordinator: Coord) { vc.player?.pause(); vc.player = nil; coordinator.srv?.stop(); coordinator.srv = nil }
+}
+
+private struct AvPlayerRouterSheet: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var shareItem: AvExportURL?
+
+    var body: some View {
+        Group {
+            if AvFile.needsVLC(url) {
+                #if canImport(VLCKitSPM)
+                AvVLCPlayerView(url: url)
+                #else
+                NavigationStack {
+                    VStack(spacing: 14) {
+                        Image(systemName: "film").font(.largeTitle).foregroundColor(.orange)
+                        Text("MKV Player Package Missing").font(.headline)
+                        Text("Add VLCKitSPM to project.yml and rebuild to play .\(url.pathExtension.lowercased()) files.").font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        Button("Share / Open in VLC") { shareItem = AvExportURL(url: url) }.buttonStyle(.borderedProminent)
+                    }.padding()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                    .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
+                }
+                #endif
+            } else {
+                AvAVPlayerSheet(url: url)
+            }
+        }
+    }
 }
 
 // MARK: - Sheets
@@ -1826,6 +1959,15 @@ private struct AvSettingsSheet: View {
                     Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode (Off = Desktop PC)", systemImage: "iphone") }
                     Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
                     HStack { Label("IDM Turbo Engine", systemImage: "bolt.fill"); Spacer(); Text("Up to 6 streams").font(.caption.bold()).foregroundColor(.green) }
+                    HStack {
+                        Label("MKV / AVI Player", systemImage: "film.fill")
+                        Spacer()
+                        #if canImport(VLCKitSPM)
+                        Text("VLCKit Active").font(.caption.bold()).foregroundColor(.green)
+                        #else
+                        Text("Add VLCKitSPM").font(.caption.bold()).foregroundColor(.orange)
+                        #endif
+                    }
                 }
                 Section {
                     Button(role: .destructive) { vm.history.removeAll() } label: { Label("Clear Browsing History", systemImage: "trash") }
@@ -1980,7 +2122,7 @@ private struct AvDownloadsSheet: View {
             .navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .sheet(item: $expItem) { AvExportPicker(url: $0.url) }
-            .sheet(item: $playItem) { AvPlayerSheet(url: $0.url) }
+            .sheet(item: $playItem) { AvPlayerRouterSheet(url: $0.url) }
             .sheet(item: $qlItem) { AvQuickLookSheet(url: $0.url) }
             .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
         }
@@ -1998,8 +2140,15 @@ private struct AvDownloadsSheet: View {
             if [.downloading,.merging,.converting].contains(item.status) {
                 ProgressView(value: item.progress).tint(item.status == .converting ? .green : .blue)
                 HStack {
-                    Text(item.statusNote ?? "\(avFmtBytes(item.downloadedBytes)) / \(item.totalBytes > 0 ? avFmtBytes(item.totalBytes) : "...")").font(.caption2).foregroundColor(.secondary).lineLimit(1)
-                    Spacer(); if item.status == .downloading { Text(avFmtSpeed(item.speedBytesPerSec)).font(.caption2.bold()).foregroundColor(.blue) }
+                HStack {
+                    Text(avFmtSizeLine(item)).font(.caption2.monospacedDigit()).foregroundColor(.secondary).lineLimit(1)
+                    Spacer()
+                    if item.status == .downloading {
+                        Text(avFmtSpeedLine(item)).font(.caption2.bold().monospacedDigit()).foregroundColor(.blue)
+                    }
+                }
+                if let note = item.statusNote, !note.isEmpty {
+                    Text(note).font(.caption2).foregroundColor(.orange).lineLimit(1)
                 }
                 if item.status == .downloading {
                     HStack(spacing: 10) {
@@ -2235,7 +2384,22 @@ private struct AvStartPage: View {
                         HStack { Image(systemName: item.category.icon).foregroundColor(.white.opacity(0.8)); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1); Text("\(item.qualityLabel) • \(item.totalBytes > 0 ? avFmtBytes(item.totalBytes) : item.status.rawValue.capitalized)").font(.caption).foregroundColor(.white.opacity(0.7)) }; Spacer(); Button { dl.delete(item) } label: { Image(systemName: "trash").foregroundColor(.white.opacity(0.65)) } }
                         if [.downloading,.merging,.converting].contains(item.status) {
                             ProgressView(value: item.progress).tint(item.status == .converting ? .green : .blue)
-                            HStack { Text(item.statusNote ?? "\(Int(item.progress*100))% • \(avFmtSpeed(item.speedBytesPerSec))").font(.caption2).foregroundColor(.white.opacity(0.8)); Spacer(); if item.status == .downloading { Button("Pause") { dl.pause(item.id) }.font(.caption2.bold()).foregroundColor(.orange) } }
+                            HStack {
+                                Text(avFmtSizeLine(item)).font(.caption2.monospacedDigit()).foregroundColor(.white.opacity(0.85))
+                                Spacer()
+                                if item.status == .downloading {
+                                    Text(avFmtSpeedLine(item)).font(.caption2.bold().monospacedDigit()).foregroundColor(.cyan)
+                                }
+                            }
+                            if let note = item.statusNote, !note.isEmpty {
+                                Text(note).font(.caption2).foregroundColor(.orange).lineLimit(1)
+                            }
+                            if item.status == .downloading {
+                                HStack(spacing: 8) {
+                                    Button("Pause") { dl.pause(item.id) }.font(.caption2.bold()).foregroundColor(.orange)
+                                    Button("Cancel") { dl.cancel(item.id) }.font(.caption2.bold()).foregroundColor(.red)
+                                }
+                            }
                         } else if [.paused,.waitingForNetwork,.failed].contains(item.status) {
                             HStack(spacing: 10) {
                                 Button { dl.resume(item.id) } label: { Label("Resume", systemImage: "play.fill").font(.caption.bold()).foregroundColor(.white).padding(.horizontal, 12).padding(.vertical, 6).background(Capsule().fill(.blue)) }
@@ -2403,7 +2567,7 @@ struct ContentView: View {
         .sheet(isPresented: $showDownloads) { AvDownloadsSheet(dl: dl, onOpenSource: { openURL($0) }, onToast: { vm.showToast($0) }) }
         .sheet(item: $shotResult) { AvScreenshotPreviewSheet(shot: $0) }
         .sheet(item: $expFile) { AvExportPicker(url: $0.url) }
-        .sheet(item: $playFile) { AvPlayerSheet(url: $0.url) }
+        .sheet(item: $playFile) { AvPlayerRouterSheet(url: $0.url) }
         .sheet(item: $qlFile) { AvQuickLookSheet(url: $0.url) }
         .alert("Download File?", isPresented: confirmDLBinding) {
             if let p = vm.pendingDL {
@@ -2480,7 +2644,7 @@ struct ContentView: View {
                 Button { vm.activeTab.enterFullscreen() } label: { Label("Full-Screen Video", systemImage: "arrow.up.left.and.arrow.down.right") }
                 Button { showDownloads = true } label: { Label(dl.activeCount > 0 ? "Downloads (\(dl.activeCount) active)" : "Downloads", systemImage: "folder.fill") }
             }
-            Section(vm.isMobileMode ? "Mode: Mobile" : "Mode: Desktop PC") {
+            Section(vm.isMobileMode ? "Mode: Mobile" : "Mode: Desktop Safari") {
                 Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode", systemImage: "iphone") }
                 Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
                 Toggle(isOn: $vm.downloadPDFs) { Label("Download PDFs", systemImage: "doc.fill") }
@@ -2491,6 +2655,9 @@ struct ContentView: View {
                 Button { showSettings = true } label: { Label("Browser Settings", systemImage: "gearshape") }
             }
             Divider()
+            if let u = URL(string: vm.activeTab.urlString) {
+                Button { UIApplication.shared.open(u) } label: { Label("Open in Safari", systemImage: "safari") }
+            }
             Button { vm.activeTab.goHome(); vm.startSection = .favorites } label: { Label("Start Page / Home", systemImage: "house") }
             if vm.activeTab.canGoForward { Button { vm.activeTab.webView.goForward() } label: { Label("Forward", systemImage: "chevron.right") } }
             Button { showAddFav = true } label: { Label("Add to Favorites", systemImage: "star") }
