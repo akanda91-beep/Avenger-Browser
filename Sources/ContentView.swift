@@ -8,6 +8,10 @@ import Network
 import UniformTypeIdentifiers
 import Photos
 import QuickLook
+#if canImport(VLCKitSPM)
+import VLCKitSPM
+#endif
+
 
 // MARK: - Models
 
@@ -132,11 +136,13 @@ enum AvStartSection: Int, CaseIterable {
 // MARK: - File, Photo & Formatting Helpers
 
 private enum AvFile {
-    static let dlExts: Set<String> = ["zip","rar","7z","tar","gz","bz2","xz","exe","msi","dmg","pkg","apk","ipa","deb","iso","doc","docx","xls","xlsx","ppt","pptx","csv","txt","rtf","epub","json","xml","mp3","m4a","wav","flac","ogg","aac","pdf"]
+    static let dlExts: Set<String> = ["zip","rar","7z","tar","gz","bz2","xz","exe","msi","dmg","pkg","apk","ipa","deb","iso","doc","docx","xls","xlsx","ppt","pptx","csv","txt","rtf","epub","json","xml","mp3","m4a","wav","flac","ogg","aac","pdf","mkv","avi","flv","wmv"]
     static let imgExts: Set<String> = ["jpg","jpeg","png","webp","heic","heif","gif","bmp","svg","tiff","ico"]
     static let docExts: Set<String> = ["pdf","doc","docx","xls","xlsx","ppt","pptx","csv","txt","rtf","epub","md","pages","numbers","key","json","xml"]
-    static let vidExts: Set<String> = ["mp4","m4v","mov","webm","mkv","ts","m3u8","avi"]
+    static let vidExts: Set<String> = ["mp4","m4v","mov","webm","mkv","ts","m3u8","avi","flv","wmv","divx","mpg","mpeg","3gp","ogv","vob"]
+    static let vlcExts: Set<String> = ["mkv","avi","flv","wmv","webm","divx","mpg","mpeg","3gp","ogv","vob"]
 
+    static func needsVLC(_ u: URL) -> Bool { vlcExts.contains(u.pathExtension.lowercased()) }
     static func isDownloadableURL(_ u: URL) -> Bool { dlExts.contains(u.pathExtension.lowercased()) }
     static func isPDF(response: URLResponse?, url: URL?) -> Bool {
         (response?.mimeType ?? "").lowercased().contains("application/pdf") || url?.pathExtension.lowercased() == "pdf"
@@ -144,7 +150,8 @@ private enum AvFile {
     static func category(filename: String, mime: String?) -> AvCategory {
         let ext = (filename as NSString).pathExtension.lowercased()
         let m = (mime ?? "").lowercased()
-        if vidExts.contains(ext) || m.hasPrefix("video/") || m.contains("mpegurl") { return .video }
+        if vidExts.contains(ext) || m.hasPrefix("video/") || m.contains("mpegurl") || m.contains("matroska") { return .video }
+
         if imgExts.contains(ext) || m.hasPrefix("image/") { return .image }
         if docExts.contains(ext) || m.contains("pdf") || m.contains("word") || m.contains("excel") || m.contains("spreadsheet") || m.contains("presentation") || m.hasPrefix("text/") { return .document }
         return .software
@@ -158,7 +165,7 @@ private enum AvFile {
             "application/msword":"doc","application/vnd.openxmlformats-officedocument.wordprocessingml.document":"docx",
             "application/vnd.ms-excel":"xls","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":"xlsx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation":"pptx","text/csv":"csv",
-            "text/plain":"txt","video/mp4":"mp4","video/webm":"webm","audio/mpeg":"mp3"
+            "text/plain":"txt","video/mp4":"mp4","video/webm":"webm","video/x-matroska":"mkv","audio/mpeg":"mp3"
         ]
         return map[m]
     }
@@ -231,7 +238,20 @@ private func avFmtBytes(_ b: Int64) -> String {
     let f = ByteCountFormatter(); f.allowedUnits = [.useKB, .useMB, .useGB]; f.countStyle = .file
     return f.string(fromByteCount: b)
 }
-private func avFmtSpeed(_ bps: Double) -> String { bps > 0 ? "\(avFmtBytes(Int64(bps)))/s" : "Connecting..." }
+    
+private func avFmtSizeLine(_ item: AvDownloadItem) -> String {
+    if item.downloadedBytes > 0 {
+        let tot = item.totalBytes >= item.downloadedBytes ? avFmtBytes(item.totalBytes) : "..."
+        return "\(avFmtBytes(item.downloadedBytes)) / \(tot)"
+    }
+    if item.totalBytes > 0 { return "0 KB / \(avFmtBytes(item.totalBytes))" }
+    return item.progress > 0 ? "\(Int(item.progress * 100))% downloaded" : "Starting..."
+}
+private func avFmtSpeedLine(_ item: AvDownloadItem) -> String {
+    if item.speedBytesPerSec > 0 { return "\(avFmtBytes(Int64(item.speedBytesPerSec)))/s" }
+    return (item.downloadedBytes > 0 || item.progress > 0) ? "Calculating..." : "Connecting..."
+}
+
 private func avFmtDur(_ s: Double) -> String {
     guard s.isFinite, s >= 1 else { return "" }
     let t = Int(s), h = t / 3600, m = (t % 3600) / 60, sec = t % 60
@@ -292,11 +312,21 @@ private final class AvAdBlockerEngine {
         "trafficstars.com","adsterra.com","popads.net","popcash.net","propellerads.com","hilltopads.net",
         "adcash.com","clickadu.com","monetag.com","zeroredirect.com","highperformanceformat.com"
     ]
+    static func isCaptchaURL(_ u: URL) -> Bool {
+        let h = (u.host ?? "").lowercased(), p = u.path.lowercased()
+        return h == "challenges.cloudflare.com" || h.hasSuffix(".challenges.cloudflare.com")
+            || h == "hcaptcha.com" || h.hasSuffix(".hcaptcha.com")
+            || h == "recaptcha.net" || h.hasSuffix(".recaptcha.net")
+            || h == "arkoselabs.com" || h.hasSuffix(".arkoselabs.com")
+            || p.hasPrefix("/cdn-cgi/") || p.contains("/recaptcha/")
+    }
     static func isAdURL(_ u: URL) -> Bool {
+        if isCaptchaURL(u) { return false }
         let a = u.absoluteString.lowercased(), h = (u.host ?? "").lowercased()
         if domains.contains(where: { h == $0 || h.hasSuffix("." + $0) }) { return true }
         return ["/pagead/","/ptracking","ad_type=","adunit","popunder","clickunder","preroll","vast.xml","vmap"].contains { a.contains($0) }
     }
+    
     func prepare(_ done: @escaping (WKContentRuleList?) -> Void) {
         if let r = ruleList { done(r); return }
         pending.append(done); guard !busy else { return }; busy = true
@@ -307,8 +337,17 @@ private final class AvAdBlockerEngine {
             rules.append(["trigger": ["url-filter": f], "action": ["type": "block"]])
         }
         rules.append(["trigger": ["url-filter": ".*"], "action": ["type": "css-display-none", "selector": ".adsbygoogle,ins.adsbygoogle,iframe[src*='doubleclick'],iframe[src*='exoclick'],iframe[src*='juicyads'],iframe[src*='adsterra'],iframe[src*='popads'],[id^='google_ads_'],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker"]])
+        for allow in [
+            "^https?://([^/]+\\.)?challenges\\.cloudflare\\.com/.*",
+            "^https?://([^/]+\\.)?hcaptcha\\.com/.*",
+            "^https?://([^/]+\\.)?recaptcha\\.net/.*",
+            "^https?://([^/]+\\.)?arkoselabs\\.com/.*",
+            "^https?://www\\.gstatic\\.com/recaptcha/.*"
+        ] {
+            rules.append(["trigger": ["url-filter": allow], "action": ["type": "ignore-previous-rules"]])
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: rules), let json = String(data: data, encoding: .utf8) else { finish(nil); return }
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "AvengerAdRulesV8", encodedContentRuleList: json) { [weak self] l, _ in self?.finish(l) }
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "AvengerAdRulesV10", encodedContentRuleList: json) { [weak self] l, _ in self?.finish(l) }
     }
     private func finish(_ l: WKContentRuleList?) {
         DispatchQueue.main.async { self.ruleList = l; self.busy = false; let c = self.pending; self.pending.removeAll(); c.forEach { $0(l) } }
@@ -318,40 +357,36 @@ private final class AvAdBlockerEngine {
 // MARK: - Injected Scripts
 
 private enum AvScripts {
-    static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+    private static let capGuard = "if(location.protocol==='about:'||/(^|\\.)(challenges\\.cloudflare\\.com|hcaptcha\\.com|arkoselabs\\.com|funcaptcha\\.com|recaptcha\\.net)$/i.test(location.hostname||'')||(location.pathname||'').indexOf('/cdn-cgi/')===0||(location.pathname||'').indexOf('/recaptcha/')!==-1)return;"
 
-    static let desktopJS = #"""
-    (function(){if(window.__avD)return;window.__avD=1;var u='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';function d(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v},configurable:true})}catch(e){}}d(Navigator.prototype,'userAgent',u);d(Navigator.prototype,'platform','Win32');d(Navigator.prototype,'vendor','Google Inc.');d(Navigator.prototype,'maxTouchPoints',0);d(Navigator.prototype,'userAgentData',{brands:[{brand:'Google Chrome',version:'131'},{brand:'Chromium',version:'131'}],mobile:false,platform:'Windows',getHighEntropyValues:function(){return Promise.resolve({architecture:'x86',bitness:'64',mobile:false,platform:'Windows',platformVersion:'15.0.0'})},toJSON:function(){return{mobile:false,platform:'Windows'}}});d(Screen.prototype,'width',1920);d(Screen.prototype,'height',1080);d(window,'outerWidth',1920);d(window,'outerHeight',1080);d(window,'orientation',undefined);try{var om=window.matchMedia.bind(window);window.matchMedia=function(q){var s=String(q||'').toLowerCase().replace(/\s+/g,''),f=null;if(s.indexOf('pointer:coarse')>-1||s.indexOf('hover:none')>-1)f=false;else if(s.indexOf('pointer:fine')>-1||s.indexOf('hover:hover')>-1)f=true;return f===null?om(q):{matches:f,media:q,onchange:null,addListener:function(){},removeListener:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}catch(e){}function vp(){try{var h=document.head||document.documentElement;if(!h)return;var m=document.querySelector('meta[name="viewport"]'),v='width=1280, initial-scale=0.31, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes';if(!m){m=document.createElement('meta');m.name='viewport';m.content=v;h.appendChild(m)}else if(m.content!==v)m.setAttribute('content',v)}catch(e){}}vp();document.addEventListener('DOMContentLoaded',vp,{once:true})})();
+    static let fullscreenJS = "(function(){" + capGuard + #"""
+    if(window.__avFS)return;window.__avFS=1;var oR=Element.prototype.requestFullscreen,oW=Element.prototype.webkitRequestFullscreen;try{Object.defineProperty(Document.prototype,'fullscreenEnabled',{get:function(){return true},configurable:true});Object.defineProperty(Document.prototype,'webkitFullscreenEnabled',{get:function(){return true},configurable:true})}catch(e){}function bv(r){var s=(r&&r.querySelectorAll)?r:document,vs=Array.from(s.querySelectorAll('video'));if(!vs.length&&s!==document)vs=Array.from(document.querySelectorAll('video'));var b=null,ms=-1;vs.forEach(function(v){var q=v.getBoundingClientRect(),a=q.width*q.height,ad=!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads')),sc=a+(!v.paused?2e6:0)-(ad?5e6:0);if(a>4e3&&sc>ms){ms=sc;b=v}});return b||vs[0]||null}function ef(el){var v=(el&&el.tagName==='VIDEO')?el:bv(el);if(v&&typeof v.webkitEnterFullscreen==='function'){try{v.webkitEnterFullscreen();return Promise.resolve()}catch(e){}}if(oR&&el){try{var p=oR.call(el);return p&&p.then?p:Promise.resolve()}catch(e){}}if(oW&&el){try{oW.call(el);return Promise.resolve()}catch(e){}}return Promise.resolve()}try{Element.prototype.requestFullscreen=function(){return ef(this)};Element.prototype.webkitRequestFullscreen=function(){return ef(this)}}catch(e){}window.__avengerEnterVideoFullscreen=function(){ef(document)};document.addEventListener('click',function(e){try{var t=e.target;if(!t||!t.closest||!t.closest('.ytp-fullscreen-button,.vjs-fullscreen-control,.jw-icon-fullscreen,.plyr__control[data-plyr="fullscreen"],button[aria-label*="full screen" i],button[title*="full screen" i],button[aria-label*="fullscreen" i]'))return;var v=bv(document);if(v&&typeof v.webkitEnterFullscreen==='function'){e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();try{v.webkitEnterFullscreen()}catch(r){ef(v)}}}catch(r){}},true);setInterval(function(){document.querySelectorAll('video').forEach(function(v){v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','')});document.querySelectorAll('iframe').forEach(function(f){f.setAttribute('allowfullscreen','true');f.setAttribute('webkitallowfullscreen','true');var a=f.getAttribute('allow')||'';if(a.indexOf('fullscreen')<0)f.setAttribute('allow',a?a+'; fullscreen':'fullscreen; autoplay; picture-in-picture')})},1500)})();
     """#
 
-    static let fullscreenJS = #"""
-    (function(){if(window.__avFS)return;window.__avFS=1;var oR=Element.prototype.requestFullscreen,oW=Element.prototype.webkitRequestFullscreen;try{Object.defineProperty(Document.prototype,'fullscreenEnabled',{get:function(){return true},configurable:true});Object.defineProperty(Document.prototype,'webkitFullscreenEnabled',{get:function(){return true},configurable:true})}catch(e){}function bv(r){var s=(r&&r.querySelectorAll)?r:document,vs=Array.from(s.querySelectorAll('video'));if(!vs.length&&s!==document)vs=Array.from(document.querySelectorAll('video'));var b=null,ms=-1;vs.forEach(function(v){var q=v.getBoundingClientRect(),a=q.width*q.height,ad=!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads')),sc=a+(!v.paused?2e6:0)-(ad?5e6:0);if(a>4e3&&sc>ms){ms=sc;b=v}});return b||vs[0]||null}function ef(el){var v=(el&&el.tagName==='VIDEO')?el:bv(el);if(v&&typeof v.webkitEnterFullscreen==='function'){try{v.webkitEnterFullscreen();return Promise.resolve()}catch(e){}}if(oR&&el){try{var p=oR.call(el);return p&&p.then?p:Promise.resolve()}catch(e){}}if(oW&&el){try{oW.call(el);return Promise.resolve()}catch(e){}}return Promise.resolve()}try{Element.prototype.requestFullscreen=function(){return ef(this)};Element.prototype.webkitRequestFullscreen=function(){return ef(this)}}catch(e){}window.__avengerEnterVideoFullscreen=function(){ef(document)};document.addEventListener('click',function(e){try{var t=e.target;if(!t||!t.closest||!t.closest('.ytp-fullscreen-button,.vjs-fullscreen-control,.jw-icon-fullscreen,.plyr__control[data-plyr="fullscreen"],button[aria-label*="full screen" i],button[title*="full screen" i],button[aria-label*="fullscreen" i]'))return;var v=bv(document);if(v&&typeof v.webkitEnterFullscreen==='function'){e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();try{v.webkitEnterFullscreen()}catch(r){ef(v)}}}catch(r){}},true);setInterval(function(){document.querySelectorAll('video').forEach(function(v){v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','')});document.querySelectorAll('iframe').forEach(function(f){f.setAttribute('allowfullscreen','true');f.setAttribute('webkitallowfullscreen','true');var a=f.getAttribute('allow')||'';if(a.indexOf('fullscreen')<0)f.setAttribute('allow',a?a+'; fullscreen':'fullscreen; autoplay; picture-in-picture')})},1500)})();
+    static let universalDLJS = "(function(){" + capGuard + #"""
+    if(window.__avU)return;window.__avU=1;function p(x){try{window.webkit.messageHandlers.avengerVideo.postMessage(x)}catch(e){}}document.addEventListener('touchstart',function(e){try{var el=e.target,u='';while(el&&el!==document.body){if(el.tagName==='IMG'&&(el.currentSrc||el.src)){u=el.currentSrc||el.src;break}if(el.tagName==='PICTURE'){var i=el.querySelector('img');if(i&&(i.currentSrc||i.src)){u=i.currentSrc||i.src;break}}var bg=getComputedStyle(el).backgroundImage;if(bg&&bg.indexOf('url(')===0){var m=bg.match(/url\(["']?(.*?)["']?\)/);if(m&&m[1]&&m[1].indexOf('data:')!==0){u=m[1];break}}el=el.parentElement}p({type:'touchedImage',url:u?new URL(u,location.href).href:''})}catch(r){p({type:'touchedImage',url:''})}},{passive:true,capture:true});function sb(h,n){fetch(h).then(function(r){return r.blob()}).then(function(b){var fr=new FileReader();fr.onloadend=function(){var s=String(fr.result||''),c=s.indexOf(',');if(c<0)return;var b6=s.slice(c+1),id='b_'+Date.now()+'_'+Math.floor(Math.random()*9999);p({type:'blobStart',id:id,name:n||'download',mime:b.type||''});for(var i=0;i<b6.length;i+=524288)p({type:'blobChunk',id:id,data:b6.slice(i,i+524288)});p({type:'blobEnd',id:id})};fr.readAsDataURL(b)}).catch(function(){})}function ia(el){if(!el||el.tagName!=='A')return false;var h=el.getAttribute('href')||'',n=el.getAttribute('download')||'';if(h.indexOf('data:')===0){p({type:'dataDL',name:n||'download',dataUrl:h});return true}if(h.indexOf('blob:')===0){sb(h,n||'download');return true}return false}document.addEventListener('click',function(e){var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(el&&ia(el)){e.preventDefault();e.stopPropagation()}},true);var oc=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(ia(this))return;return oc.apply(this,arguments)};window.__avSetOverlaysVisible=function(vis){var w=document.getElementById('__avenger_floating_dl_wrap');if(w)w.style.visibility=vis?'visible':'hidden'}})();
     """#
 
-    static let universalDLJS = #"""
-    (function(){if(window.__avU)return;window.__avU=1;function p(x){try{window.webkit.messageHandlers.avengerVideo.postMessage(x)}catch(e){}}document.addEventListener('touchstart',function(e){try{var el=e.target,u='';while(el&&el!==document.body){if(el.tagName==='IMG'&&(el.currentSrc||el.src)){u=el.currentSrc||el.src;break}if(el.tagName==='PICTURE'){var i=el.querySelector('img');if(i&&(i.currentSrc||i.src)){u=i.currentSrc||i.src;break}}var bg=getComputedStyle(el).backgroundImage;if(bg&&bg.indexOf('url(')===0){var m=bg.match(/url\(["']?(.*?)["']?\)/);if(m&&m[1]&&m[1].indexOf('data:')!==0){u=m[1];break}}el=el.parentElement}p({type:'touchedImage',url:u?new URL(u,location.href).href:''})}catch(r){p({type:'touchedImage',url:''})}},{passive:true,capture:true});function sb(h,n){fetch(h).then(function(r){return r.blob()}).then(function(b){var fr=new FileReader();fr.onloadend=function(){var s=String(fr.result||''),c=s.indexOf(',');if(c<0)return;var b6=s.slice(c+1),id='b_'+Date.now()+'_'+Math.floor(Math.random()*9999);p({type:'blobStart',id:id,name:n||'download',mime:b.type||''});for(var i=0;i<b6.length;i+=524288)p({type:'blobChunk',id:id,data:b6.slice(i,i+524288)});p({type:'blobEnd',id:id})};fr.readAsDataURL(b)}).catch(function(){})}function ia(el){if(!el||el.tagName!=='A')return false;var h=el.getAttribute('href')||'',n=el.getAttribute('download')||'';if(h.indexOf('data:')===0){p({type:'dataDL',name:n||'download',dataUrl:h});return true}if(h.indexOf('blob:')===0){sb(h,n||'download');return true}return false}document.addEventListener('click',function(e){var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(el&&ia(el)){e.preventDefault();e.stopPropagation()}},true);var oc=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(ia(this))return;return oc.apply(this,arguments)};window.__avSetOverlaysVisible=function(vis){var w=document.getElementById('__avenger_floating_dl_wrap');if(w)w.style.visibility=vis?'visible':'hidden'}})();
+    static let popUpJS = "(function(){" + capGuard + #"""
+    if(window.__avP)return;window.__avP=1;var dr=/\.(pdf|zip|rar|7z|tar|gz|bz2|xz|exe|msi|dmg|pkg|apk|ipa|deb|iso|doc|docx|xls|xlsx|ppt|pptx|csv|rtf|txt|epub|jpg|jpeg|png|webp|gif|svg|heic|mp3|wav|m4a|flac|mkv|avi|mp4)(\?|#|$)/i,ar=/(doubleclick|googlesyndication|exoclick|juicyads|trafficjunky|popads|propellerads|adsterra|hilltopads|adcash|clickadu|monetag|zeroredirect)/i;function idl(u){return u&&!ar.test(u)&&(dr.test(u)||/^(blob:|data:)/i.test(u))}function n(d){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedPopup',detail:String(d||'Pop-up')})}catch(e){}}try{window.open=function(u){var s=String(u||'');if(idl(s)){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'downloadIntent',url:new URL(s,location.href).href})}catch(e){}return null}n(s);return{closed:true,focus:function(){},blur:function(){},close:function(){},location:{href:''}}}}catch(e){}document.addEventListener('click',function(e){try{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var t=(el.getAttribute('target')||'').toLowerCase(),h=(el.getAttribute('href')||'').toLowerCase(),x=false;try{x=new URL(el.href,location.href).hostname!==location.hostname}catch(r){}if(el.hasAttribute('download')||idl(el.href))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.7&&q.height>=innerHeight*0.5&&(parseFloat(cs.opacity)<0.15||cs.backgroundColor==='rgba(0, 0, 0, 0)')&&x){e.preventDefault();e.stopImmediatePropagation();el.remove();n(el.href);return}if(t==='_blank'||t==='_new'){e.preventDefault();e.stopImmediatePropagation();if(!x&&h&&!h.startsWith('javascript:'))location.href=el.href;else n(el.href)}}catch(r){}},true);setInterval(function(){try{document.querySelectorAll('a[target="_blank"],div[style*="z-index"],iframe[style*="opacity: 0"]').forEach(function(el){if((el.id&&el.id.indexOf('__avenger')===0)||(el.querySelector&&el.querySelector('video,iframe[src*="cloudflare"]')))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((parseInt(cs.zIndex,10)||0)>=9999&&(cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.65&&q.height>=innerHeight*0.4&&(parseFloat(cs.opacity)<=0.05||cs.backgroundColor==='rgba(0, 0, 0, 0)')){el.remove();n('Overlay trap')}})}catch(e){}},1500)})();
     """#
 
-    static let popUpJS = #"""
-    (function(){if(window.__avP)return;window.__avP=1;var dr=/\.(pdf|zip|rar|7z|tar|gz|bz2|xz|exe|msi|dmg|pkg|apk|ipa|deb|iso|doc|docx|xls|xlsx|ppt|pptx|csv|rtf|txt|epub|jpg|jpeg|png|webp|gif|svg|heic|mp3|wav|m4a|flac)(\?|#|$)/i,ar=/(doubleclick|googlesyndication|exoclick|juicyads|trafficjunky|popads|propellerads|adsterra|hilltopads|adcash|clickadu|monetag|zeroredirect)/i;function idl(u){return u&&!ar.test(u)&&(dr.test(u)||/^(blob:|data:)/i.test(u))}function n(d){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedPopup',detail:String(d||'Pop-up')})}catch(e){}}try{window.open=function(u){var s=String(u||'');if(idl(s)){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'downloadIntent',url:new URL(s,location.href).href})}catch(e){}return null}n(s);return{closed:true,focus:function(){},blur:function(){},close:function(){},location:{href:''}}}}catch(e){}document.addEventListener('click',function(e){try{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var t=(el.getAttribute('target')||'').toLowerCase(),h=(el.getAttribute('href')||'').toLowerCase(),x=false;try{x=new URL(el.href,location.href).hostname!==location.hostname}catch(r){}if(el.hasAttribute('download')||idl(el.href))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.7&&q.height>=innerHeight*0.5&&(parseFloat(cs.opacity)<0.15||cs.backgroundColor==='rgba(0, 0, 0, 0)')&&x){e.preventDefault();e.stopImmediatePropagation();el.remove();n(el.href);return}if(t==='_blank'||t==='_new'){e.preventDefault();e.stopImmediatePropagation();if(!x&&h&&!h.startsWith('javascript:'))location.href=el.href;else n(el.href)}}catch(r){}},true);setInterval(function(){try{document.querySelectorAll('a[target="_blank"],div[style*="z-index"],iframe[style*="opacity: 0"]').forEach(function(el){if((el.id&&el.id.indexOf('__avenger')===0)||(el.querySelector&&el.querySelector('video')))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((parseInt(cs.zIndex,10)||0)>=9999&&(cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.65&&q.height>=innerHeight*0.4&&(parseFloat(cs.opacity)<=0.05||cs.backgroundColor==='rgba(0, 0, 0, 0)')){el.remove();n('Overlay trap')}})}catch(e){}},1500)})();
+    static let adBlockJS = "(function(){" + capGuard + #"""
+    if(window.__avA)return;window.__avA=1;function n(){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedAd'})}catch(e){}}var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads_"],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker,iframe[src*="doubleclick"],iframe[src*="exoclick"],iframe[src*="juicyads"],iframe[src*="adsterra"],iframe[src*="popads"]{display:none!important;visibility:hidden!important;height:0!important}';(document.head||document.documentElement).appendChild(s);setInterval(function(){try{['.ytp-ad-skip-button','.ytp-ad-skip-button-modern','.ytp-skip-ad-button','button[class*="skip-ad"]','.videoAdUiSkipButton'].forEach(function(sel){document.querySelectorAll(sel).forEach(function(b){if(b&&b.offsetParent!==null){b.click();n()}})});var y=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting');if(y){var v=y.querySelector('video');if(v){v.muted=true;if(isFinite(v.duration)&&v.duration>0)v.currentTime=v.duration;else v.playbackRate=16;n()}}var m=document.querySelector('ytd-enforcement-message-view-model');if(m){var d=m.closest('tp-yt-paper-dialog');if(d)d.remove();var mv=document.querySelector('video');if(mv&&mv.paused)mv.play().catch(function(){})}}catch(e){}},500)})();
     """#
 
-    static let adBlockJS = #"""
-    (function(){if(window.__avA)return;window.__avA=1;function n(){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedAd'})}catch(e){}}var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads_"],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker,iframe[src*="doubleclick"],iframe[src*="exoclick"],iframe[src*="juicyads"],iframe[src*="adsterra"],iframe[src*="popads"]{display:none!important;visibility:hidden!important;height:0!important}';(document.head||document.documentElement).appendChild(s);setInterval(function(){try{['.ytp-ad-skip-button','.ytp-ad-skip-button-modern','.ytp-skip-ad-button','button[class*="skip-ad"]','.videoAdUiSkipButton'].forEach(function(sel){document.querySelectorAll(sel).forEach(function(b){if(b&&b.offsetParent!==null){b.click();n()}})});var y=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting');if(y){var v=y.querySelector('video');if(v){v.muted=true;if(isFinite(v.duration)&&v.duration>0)v.currentTime=v.duration;else v.playbackRate=16;n()}}var m=document.querySelector('ytd-enforcement-message-view-model');if(m){var d=m.closest('tp-yt-paper-dialog');if(d)d.remove();var mv=document.querySelector('video');if(mv&&mv.paused)mv.play().catch(function(){})}}catch(e){}},500)})();
+    static let snifferJS = "(function(){" + capGuard + #"""
+    if(window.__avS)return;window.__avS=1;var sn=new Set();window.__avClearSeen=function(){sn.clear()};var ad=['doubleclick','googlesyndication','googleadservices','imasdk','exoclick','exosrv','juicyads','trafficjunky','popads','propellerads','adsterra','hilltopads','adcash','clickadu','monetag','spotx','springserve','innovid','teads','vast','vpaid','vmap','preroll','pre-roll','midroll','outstream','adserver','adtag','adunit','pagead','/ads/','_ad.','-ad.','sponsor','ctier='];function ia(u,d,f){if(f)return true;var l=String(u||'').toLowerCase();for(var i=0;i<ad.length;i++)if(l.indexOf(ad[i])>-1)return true;return d&&d>0&&d<25}function p(x){try{window.webkit.messageHandlers.avengerVideo.postMessage(x)}catch(e){}}function ab(u){try{return new URL(u,location.href).href}catch(e){return u}}function qg(l){return l.indexOf('2160')>-1||l.indexOf('4k')>-1?'2160p':l.indexOf('1440')>-1?'1440p':l.indexOf('1080')>-1?'1080p':l.indexOf('720')>-1?'720p':l.indexOf('480')>-1?'480p':l.indexOf('360')>-1?'360p':l.indexOf('240')>-1?'240p':'Direct Video'}function rp(u,q,f,t,sz,d,fa){if(!u||u.indexOf('blob:')===0||u.indexOf('data:')===0)return;var dv=(typeof d==='number'&&isFinite(d)&&d>0)?d:0,sv=(typeof sz==='number'&&isFinite(sz)&&sz>0)?sz:0;if(sn.has(u)&&dv===0&&sv===0)return;sn.add(u);p({type:'stream',url:u,quality:q||'Direct Video',format:f||'MP4',title:t||document.title||'Video',referer:location.href,size:sv,duration:dv,isAd:ia(u,dv,fa)})}function cl(r){if(!r||typeof r!=='string'||r.indexOf('blob:')===0||r.indexOf('data:')===0)return null;var a=ab(r),l=a.toLowerCase();if(l.indexOf('.m3u8')>-1||l.indexOf('format=m3u8')>-1)return{url:a,format:'HLS',quality:'Auto (HLS)'};if(l.indexOf('.mp4')>-1||l.indexOf('mime=video%2fmp4')>-1||l.indexOf('mime=video/mp4')>-1)return{url:a,format:'MP4',quality:qg(l)};if(l.indexOf('.mkv')>-1)return{url:a,format:'MKV',quality:qg(l)};if(l.indexOf('.webm')>-1||l.indexOf('mime=video%2fwebm')>-1)return{url:a,format:'WEBM',quality:qg(l)};if(l.indexOf('.mov')>-1||l.indexOf('.m4v')>-1)return{url:a,format:'MP4',quality:qg(l)};return null}function yt(d){try{if(!d||!d.streamingData)return;var t=(d.videoDetails&&d.videoDetails.title)||document.title||'Video',du=(d.videoDetails&&d.videoDetails.lengthSeconds)?parseFloat(d.videoDetails.lengthSeconds):0;if(d.streamingData.hlsManifestUrl)rp(d.streamingData.hlsManifestUrl,'Auto (HLS)','HLS',t,0,du,false);(d.streamingData.formats||[]).forEach(function(f){if(f&&f.url)rp(f.url,f.qualityLabel||(f.height?f.height+'p':'MP4'),'MP4',t,parseInt(f.contentLength||'0',10),du,false)});(d.streamingData.adaptiveFormats||[]).forEach(function(f){if(f&&f.url&&f.mimeType&&f.mimeType.indexOf('video/mp4')>-1)rp(f.url,f.qualityLabel||(f.height?f.height+'p':'HD'),'MP4',t,parseInt(f.contentLength||'0',10),du,false)})}catch(e){}}window.__avReport=rp;window.__avClassify=cl;window.__avPost=p;window.__avYT=yt;var of=window.fetch;if(of)window.fetch=function(){var a=arguments;try{var u=typeof a[0]==='string'?a[0]:(a[0]&&a[0].url)||'',m=cl(u);if(m)rp(m.url,m.quality,m.format,document.title,0,0,false)}catch(e){}return of.apply(this,a).then(function(r){try{var ru=r.url||'',lr=ru.toLowerCase(),ct=(r.headers&&r.headers.get('content-type')||'').toLowerCase(),c=parseInt((r.headers&&r.headers.get('content-length'))||'0',10)||0;if(ct.indexOf('mpegurl')>-1||lr.indexOf('.m3u8')>-1)rp(ru,'Auto (HLS)','HLS',document.title,c,0,false);else if(ct.indexOf('video/')>-1)rp(ru,qg(lr),ct.indexOf('webm')>-1?'WEBM':ct.indexOf('matroska')>-1?'MKV':'MP4',document.title,c,0,false);else if(lr.indexOf('/youtubei/v1/player')>-1)r.clone().json().then(yt).catch(function(){});else if(c<2e5&&/(playlist|master|manifest|hls|index)/.test(lr))r.clone().text().then(function(t){if(t&&t.indexOf('#EXTM3U')===0)rp(ru,'Auto (HLS)','HLS',document.title,0,0,false)}).catch(function(){})}catch(e){}return r})};var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){this.__u=u;try{var c=cl(u);if(c)rp(c.url,c.quality,c.format,document.title,0,0,false)}catch(e){}return oo.apply(this,arguments)};XMLHttpRequest.prototype.send=function(){this.addEventListener('load',function(){try{var u=this.responseURL||this.__u||'',lu=u.toLowerCase(),ct=(this.getResponseHeader('content-type')||'').toLowerCase(),c=parseInt(this.getResponseHeader('content-length')||'0',10)||0;if(ct.indexOf('mpegurl')>-1)rp(u,'Auto (HLS)','HLS',document.title,c,0,false);else if(ct.indexOf('video/')>-1)rp(u,qg(lu),ct.indexOf('matroska')>-1?'MKV':'MP4',document.title,c,0,false);else if(lu.indexOf('/youtubei/v1/player')>-1&&this.responseText)yt(JSON.parse(this.responseText));else if(typeof this.responseText==='string'&&this.responseText.indexOf('#EXTM3U')===0)rp(u,'Auto (HLS)','HLS',document.title,0,0,false)}catch(e){}});return os.apply(this,arguments)}})();
     """#
 
-    static let snifferJS = #"""
-    (function(){if(window.__avS)return;window.__avS=1;var sn=new Set();window.__avClearSeen=function(){sn.clear()};var ad=['doubleclick','googlesyndication','googleadservices','imasdk','exoclick','exosrv','juicyads','trafficjunky','popads','propellerads','adsterra','hilltopads','adcash','clickadu','monetag','spotx','springserve','innovid','teads','vast','vpaid','vmap','preroll','pre-roll','midroll','outstream','adserver','adtag','adunit','pagead','/ads/','_ad.','-ad.','sponsor','ctier='];function ia(u,d,f){if(f)return true;var l=String(u||'').toLowerCase();for(var i=0;i<ad.length;i++)if(l.indexOf(ad[i])>-1)return true;return d&&d>0&&d<25}function p(x){try{window.webkit.messageHandlers.avengerVideo.postMessage(x)}catch(e){}}function ab(u){try{return new URL(u,location.href).href}catch(e){return u}}function qg(l){return l.indexOf('2160')>-1||l.indexOf('4k')>-1?'2160p':l.indexOf('1440')>-1?'1440p':l.indexOf('1080')>-1?'1080p':l.indexOf('720')>-1?'720p':l.indexOf('480')>-1?'480p':l.indexOf('360')>-1?'360p':l.indexOf('240')>-1?'240p':'Direct Video'}function rp(u,q,f,t,sz,d,fa){if(!u||u.indexOf('blob:')===0||u.indexOf('data:')===0)return;var dv=(typeof d==='number'&&isFinite(d)&&d>0)?d:0,sv=(typeof sz==='number'&&isFinite(sz)&&sz>0)?sz:0;if(sn.has(u)&&dv===0&&sv===0)return;sn.add(u);p({type:'stream',url:u,quality:q||'Direct Video',format:f||'MP4',title:t||document.title||'Video',referer:location.href,size:sv,duration:dv,isAd:ia(u,dv,fa)})}function cl(r){if(!r||typeof r!=='string'||r.indexOf('blob:')===0||r.indexOf('data:')===0)return null;var a=ab(r),l=a.toLowerCase();if(l.indexOf('.m3u8')>-1||l.indexOf('format=m3u8')>-1)return{url:a,format:'HLS',quality:'Auto (HLS)'};if(l.indexOf('.mp4')>-1||l.indexOf('mime=video%2fmp4')>-1||l.indexOf('mime=video/mp4')>-1)return{url:a,format:'MP4',quality:qg(l)};if(l.indexOf('.webm')>-1||l.indexOf('mime=video%2fwebm')>-1)return{url:a,format:'WEBM',quality:qg(l)};if(l.indexOf('.mov')>-1||l.indexOf('.m4v')>-1)return{url:a,format:'MP4',quality:qg(l)};return null}function yt(d){try{if(!d||!d.streamingData)return;var t=(d.videoDetails&&d.videoDetails.title)||document.title||'Video',du=(d.videoDetails&&d.videoDetails.lengthSeconds)?parseFloat(d.videoDetails.lengthSeconds):0;if(d.streamingData.hlsManifestUrl)rp(d.streamingData.hlsManifestUrl,'Auto (HLS)','HLS',t,0,du,false);(d.streamingData.formats||[]).forEach(function(f){if(f&&f.url)rp(f.url,f.qualityLabel||(f.height?f.height+'p':'MP4'),'MP4',t,parseInt(f.contentLength||'0',10),du,false)});(d.streamingData.adaptiveFormats||[]).forEach(function(f){if(f&&f.url&&f.mimeType&&f.mimeType.indexOf('video/mp4')>-1)rp(f.url,f.qualityLabel||(f.height?f.height+'p':'HD'),'MP4',t,parseInt(f.contentLength||'0',10),du,false)})}catch(e){}}window.__avReport=rp;window.__avClassify=cl;window.__avPost=p;window.__avYT=yt;var of=window.fetch;if(of)window.fetch=function(){var a=arguments;try{var u=typeof a[0]==='string'?a[0]:(a[0]&&a[0].url)||'',m=cl(u);if(m)rp(m.url,m.quality,m.format,document.title,0,0,false)}catch(e){}return of.apply(this,a).then(function(r){try{var ru=r.url||'',lr=ru.toLowerCase(),ct=(r.headers&&r.headers.get('content-type')||'').toLowerCase(),c=parseInt((r.headers&&r.headers.get('content-length'))||'0',10)||0;if(ct.indexOf('mpegurl')>-1||lr.indexOf('.m3u8')>-1)rp(ru,'Auto (HLS)','HLS',document.title,c,0,false);else if(ct.indexOf('video/')>-1)rp(ru,qg(lr),ct.indexOf('webm')>-1?'WEBM':'MP4',document.title,c,0,false);else if(lr.indexOf('/youtubei/v1/player')>-1)r.clone().json().then(yt).catch(function(){});else if(c<2e5&&/(playlist|master|manifest|hls|index)/.test(lr))r.clone().text().then(function(t){if(t&&t.indexOf('#EXTM3U')===0)rp(ru,'Auto (HLS)','HLS',document.title,0,0,false)}).catch(function(){})}catch(e){}return r})};var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){this.__u=u;try{var c=cl(u);if(c)rp(c.url,c.quality,c.format,document.title,0,0,false)}catch(e){}return oo.apply(this,arguments)};XMLHttpRequest.prototype.send=function(){this.addEventListener('load',function(){try{var u=this.responseURL||this.__u||'',lu=u.toLowerCase(),ct=(this.getResponseHeader('content-type')||'').toLowerCase(),c=parseInt(this.getResponseHeader('content-length')||'0',10)||0;if(ct.indexOf('mpegurl')>-1)rp(u,'Auto (HLS)','HLS',document.title,c,0,false);else if(ct.indexOf('video/')>-1)rp(u,qg(lu),'MP4',document.title,c,0,false);else if(lu.indexOf('/youtubei/v1/player')>-1&&this.responseText)yt(JSON.parse(this.responseText));else if(typeof this.responseText==='string'&&this.responseText.indexOf('#EXTM3U')===0)rp(u,'Auto (HLS)','HLS',document.title,0,0,false)}catch(e){}});return os.apply(this,arguments)}})();
+    static let videoOverlayJS = "(function(){" + capGuard + #"""
+    if(window.__avO)return;window.__avO=1;var wid='__avenger_floating_dl_wrap',av=null;function ia(v){try{return!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads,[class*="preroll"],[id*="preroll"],[class*="vast-"]'))}catch(e){return false}}function ip(v){try{var cs=getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.1)return false;var r=v.getBoundingClientRect();if(r.width<180||r.height<100||r.bottom<=40||r.top>=innerHeight-40)return false;var d=(v.duration&&isFinite(v.duration))?v.duration:0;if(v.muted&&v.loop&&!v.controls&&(d===0||d<18))return false;return(v.videoWidth>=160&&v.videoHeight>=90)||((v.readyState>=2||v.currentTime>0||!v.paused)&&!!(v.currentSrc||v.src||v.querySelector('source[src]')))}catch(e){return false}}function sc(){try{if(window.ytInitialPlayerResponse&&window.__avYT)window.__avYT(window.ytInitialPlayerResponse)}catch(e){}try{if(performance&&performance.getEntriesByType)performance.getEntriesByType('resource').slice(-60).forEach(function(e){var m=e&&e.name&&window.__avClassify?window.__avClassify(e.name):null;if(m&&window.__avReport)window.__avReport(m.url,m.quality,m.format,document.title,e.decodedBodySize||e.encodedBodySize||e.transferSize||0,0,false)})}catch(e){}var b=null,ms=-1;Array.from(document.querySelectorAll('video')).forEach(function(v){try{var d=(v.duration&&isFinite(v.duration))?v.duration:0,ab=ia(v),sr=[];if(v.currentSrc)sr.push({s:v.currentSrc,l:v.videoHeight?v.videoHeight+'p':''});if(v.src)sr.push({s:v.src,l:v.videoHeight?v.videoHeight+'p':''});v.querySelectorAll('source').forEach(function(x){if(x.src)sr.push({s:x.src,l:x.getAttribute('label')||x.getAttribute('size')||''})});sr.forEach(function(it){if(it.s&&it.s.indexOf('blob:')!==0&&window.__avReport){var c=window.__avClassify?window.__avClassify(it.s):null;window.__avReport(it.s,it.l||(c?c.quality:'Direct Video'),c?c.format:(it.s.toLowerCase().indexOf('.m3u8')>-1?'HLS':'MP4'),document.title,0,d,ab)}});if(ip(v)){var r=v.getBoundingClientRect(),q=(r.width*r.height)+(!v.paused?2e6:0)+(d>=30?3e6:0)-(ab?6e6:0);if(q>ms){ms=q;b=v}}}catch(e){}});av=b;if(window.top===window)rb(b)}window.__avengerResetAndRescan=function(){if(window.__avClearSeen)window.__avClearSeen();sc();document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow.postMessage({__avRescan:true},'*')}catch(e){}})};addEventListener('message',function(e){if(e&&e.data&&e.data.__avRescan)window.__avengerResetAndRescan()});function mb(h,t,c){var b=document.createElement('button');b.type='button';b.title=t;b.innerHTML=h;b.style.cssText='display:inline-flex;align-items:center;justify-content:center;'+(c?'width:32px;height:32px;font-size:14px;':'padding:6px 13px;font-size:13px;')+'border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.84);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-family:-apple-system,sans-serif;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,0.45);cursor:pointer';return b}function eb(){var w=document.getElementById(wid);if(w)return w;w=document.createElement('div');w.id=wid;w.style.cssText='position:fixed;z-index:2147483647;display:none;align-items:center;gap:6px;user-select:none';var dl=mb('<span style="font-size:14px;margin-right:4px">&#8595;</span>Download','Download Video',false);dl.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();sc();if(window.__avPost)window.__avPost({type:'openPicker',title:document.title||'Video',videoHeight:(av&&av.videoHeight)||0,activeSrc:(av&&(av.currentSrc||av.src))||'',activeDuration:(av&&isFinite(av.duration))?av.duration:0})},true);var rf=mb('&#8635;','Refresh video (skip ad)',true);rf.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();rf.innerHTML='&#10003;';if(window.__avPost)window.__avPost({type:'clearStreams'});setTimeout(function(){window.__avengerResetAndRescan();setTimeout(function(){rf.innerHTML='&#8635;'},650)},120)},true);var fs=mb('&#9974;','Full-Screen Video',true);fs.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen()},true);w.appendChild(dl);w.appendChild(rf);w.appendChild(fs);(document.body||document.documentElement).appendChild(w);return w}function rb(v){var w=eb();if(!v||document.fullscreenElement||document.webkitFullscreenElement){w.style.display='none';return}var r=v.getBoundingClientRect();w.style.top=(r.top<46?Math.max(8,r.top+10):Math.max(8,r.top-38))+'px';w.style.right=Math.max(10,innerWidth-r.right+10)+'px';w.style.display='inline-flex'}setInterval(sc,1000);addEventListener('scroll',sc,{passive:true});document.addEventListener('play',sc,true);document.addEventListener('canplay',sc,true);sc()})();
     """#
 
-    static let videoOverlayJS = #"""
-    (function(){if(window.__avO)return;window.__avO=1;var wid='__avenger_floating_dl_wrap',av=null;function ia(v){try{return!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads,[class*="preroll"],[id*="preroll"],[class*="vast-"]'))}catch(e){return false}}function ip(v){try{var cs=getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.1)return false;var r=v.getBoundingClientRect();if(r.width<180||r.height<100||r.bottom<=40||r.top>=innerHeight-40)return false;var d=(v.duration&&isFinite(v.duration))?v.duration:0;if(v.muted&&v.loop&&!v.controls&&(d===0||d<18))return false;return(v.videoWidth>=160&&v.videoHeight>=90)||((v.readyState>=2||v.currentTime>0||!v.paused)&&!!(v.currentSrc||v.src||v.querySelector('source[src]')))}catch(e){return false}}function sc(){try{if(window.ytInitialPlayerResponse&&window.__avYT)window.__avYT(window.ytInitialPlayerResponse)}catch(e){}try{if(performance&&performance.getEntriesByType)performance.getEntriesByType('resource').slice(-60).forEach(function(e){var m=e&&e.name&&window.__avClassify?window.__avClassify(e.name):null;if(m&&window.__avReport)window.__avReport(m.url,m.quality,m.format,document.title,e.decodedBodySize||e.encodedBodySize||e.transferSize||0,0,false)})}catch(e){}var b=null,ms=-1;Array.from(document.querySelectorAll('video')).forEach(function(v){try{var d=(v.duration&&isFinite(v.duration))?v.duration:0,ab=ia(v),sr=[];if(v.currentSrc)sr.push({s:v.currentSrc,l:v.videoHeight?v.videoHeight+'p':''});if(v.src)sr.push({s:v.src,l:v.videoHeight?v.videoHeight+'p':''});v.querySelectorAll('source').forEach(function(x){if(x.src)sr.push({s:x.src,l:x.getAttribute('label')||x.getAttribute('size')||''})});sr.forEach(function(it){if(it.s&&it.s.indexOf('blob:')!==0&&window.__avReport){var c=window.__avClassify?window.__avClassify(it.s):null;window.__avReport(it.s,it.l||(c?c.quality:'Direct Video'),c?c.format:(it.s.toLowerCase().indexOf('.m3u8')>-1?'HLS':'MP4'),document.title,0,d,ab)}});if(ip(v)){var r=v.getBoundingClientRect(),q=(r.width*r.height)+(!v.paused?2e6:0)+(d>=30?3e6:0)-(ab?6e6:0);if(q>ms){ms=q;b=v}}}catch(e){}});av=b;if(window.top===window)rb(b)}window.__avengerResetAndRescan=function(){if(window.__avClearSeen)window.__avClearSeen();sc();document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow.postMessage({__avRescan:true},'*')}catch(e){}})};addEventListener('message',function(e){if(e&&e.data&&e.data.__avRescan)window.__avengerResetAndRescan()});function mb(h,t,c){var b=document.createElement('button');b.type='button';b.title=t;b.innerHTML=h;b.style.cssText='display:inline-flex;align-items:center;justify-content:center;'+(c?'width:32px;height:32px;font-size:14px;':'padding:6px 13px;font-size:13px;')+'border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.84);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-family:-apple-system,sans-serif;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,0.45);cursor:pointer';return b}function eb(){var w=document.getElementById(wid);if(w)return w;w=document.createElement('div');w.id=wid;w.style.cssText='position:fixed;z-index:2147483647;display:none;align-items:center;gap:6px;user-select:none';var dl=mb('<span style="font-size:14px;margin-right:4px">&#8595;</span>Download','Download Video',false);dl.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();sc();if(window.__avPost)window.__avPost({type:'openPicker',title:document.title||'Video',videoHeight:(av&&av.videoHeight)||0,activeSrc:(av&&(av.currentSrc||av.src))||'',activeDuration:(av&&isFinite(av.duration))?av.duration:0})},true);var rf=mb('&#8635;','Refresh video (skip ad)',true);rf.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();rf.innerHTML='&#10003;';if(window.__avPost)window.__avPost({type:'clearStreams'});setTimeout(function(){window.__avengerResetAndRescan();setTimeout(function(){rf.innerHTML='&#8635;'},650)},120)},true);var fs=mb('&#9974;','Full-Screen Video',true);fs.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen()},true);w.appendChild(dl);w.appendChild(rf);w.appendChild(fs);(document.body||document.documentElement).appendChild(w);return w}function rb(v){var w=eb();if(!v||document.fullscreenElement||document.webkitFullscreenElement){w.style.display='none';return}var r=v.getBoundingClientRect();w.style.top=(r.top<46?Math.max(8,r.top+10):Math.max(8,r.top-38))+'px';w.style.right=Math.max(10,innerWidth-r.right+10)+'px';w.style.display='inline-flex'}setInterval(sc,1000);addEventListener('scroll',sc,{passive:true});document.addEventListener('play',sc,true);document.addEventListener('canplay',sc,true);sc()})();
-    """#
-
-    // Fixed dark mode: checks both body & html, avoids triple-inverting videos & keeps floating Download bar dark
-    static let darkOnJS = #"""
-    (function(){if(document.getElementById('av-dk'))return;function dk(el){if(!el)return null;var bg=getComputedStyle(el).backgroundColor||'';if(!bg||bg==='transparent'||/rgba\([^)]*,\s*0(\.0+)?\s*\)/i.test(bg))return null;var m=bg.match(/\d+/g);if(!m||m.length<3)return null;return(0.299*+m[0]+0.587*+m[1]+0.114*+m[2])<120}var d=dk(document.body);if(d===null)d=dk(document.documentElement);if(d===true)return;var s=document.createElement('style');s.id='av-dk';s.textContent='html{filter:invert(1) hue-rotate(180deg)!important;background:#121212!important}img,video,picture,canvas,iframe,#__avenger_floating_dl_wrap{filter:invert(1) hue-rotate(180deg)!important}picture img,video *,#__avenger_floating_dl_wrap *{filter:none!important}';(document.head||document.documentElement).appendChild(s)})();
+    static let darkOnJS = "(function(){" + capGuard + #"""
+    if(document.getElementById('av-dk'))return;function dk(el){if(!el)return null;var bg=getComputedStyle(el).backgroundColor||'';if(!bg||bg==='transparent'||/rgba\([^)]*,\s*0(\.0+)?\s*\)/i.test(bg))return null;var m=bg.match(/\d+/g);if(!m||m.length<3)return null;return(0.299*+m[0]+0.587*+m[1]+0.114*+m[2])<120}var d=dk(document.body);if(d===null)d=dk(document.documentElement);if(d===true)return;var s=document.createElement('style');s.id='av-dk';s.textContent='html{filter:invert(1) hue-rotate(180deg)!important;background:#121212!important}img,video,picture,canvas,iframe,#__avenger_floating_dl_wrap{filter:invert(1) hue-rotate(180deg)!important}picture img,video *,#__avenger_floating_dl_wrap *{filter:none!important}';(document.head||document.documentElement).appendChild(s)})();
     """#
     static let darkOffJS = "var el=document.getElementById('av-dk');if(el)el.remove();"
 }
@@ -541,7 +576,11 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private var bgMap: [Int: UUID] = [:]
     private var bgTasks: [UUID: URLSessionDownloadTask] = [:]
     private var bgSpeed: [Int: (Date, Int64)] = [:]
-    private var wkDLs: [ObjectIdentifier: (WKDownload, UUID, NSKeyValueObservation?)] = [:]
+    private var wkDLs: [ObjectIdentifier: (WKDownload, UUID, [NSKeyValueObservation], Timer)] = [:]
+    private var wkStats: [ObjectIdentifier: (Date, Int64, Double)] = [:]
+    private var wkExpected: [ObjectIdentifier: Int64] = [:]
+    private var wkDest: [ObjectIdentifier: URL] = [:]
+
     private var blobs: [String: (URL, FileHandle, String, String)] = [:]
     private lazy var bgSession: URLSession = {
         let c = URLSessionConfiguration.background(withIdentifier: "com.desktopbrowser.app.bgdl")
@@ -601,7 +640,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     func startGeneric(url: URL, referer: String, filename: String, mime: String?, expectedBytes: Int64, category: AvCategory) {
         let dest = AvFile.uniqueURL(in: dlDir, filename: filename)
         let ext = dest.pathExtension.isEmpty ? category.rawValue : dest.pathExtension.uppercased()
-        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: nil)
+        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
         items.insert(item, at: 0)
         launchGenericFast(item)
     }
@@ -737,52 +776,114 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
 
-    // Native WKDownloadDelegate (POST, signed links, <a download>)
+    // Native WKDownloadDelegate with live byte-size & speed tracking + disk-size polling fallback
     func attachWKDownload(_ dl: WKDownload, referer: String) {
         dl.delegate = self
-        let item = AvDownloadItem(title: "Starting download...", qualityLabel: "File", sourceURL: dl.originalRequest?.url?.absoluteString ?? "", refererURL: referer, format: "FILE", localFileName: "dl_\(Int(Date().timeIntervalSince1970))", category: .software, engine: .wkDownload, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, statusNote: "Downloading...", errorMessage: nil, targetCompressHeight: nil)
+        let objID = ObjectIdentifier(dl)
+        let item = AvDownloadItem(title: "Starting download...", qualityLabel: "File", sourceURL: dl.originalRequest?.url?.absoluteString ?? "", refererURL: referer, format: "FILE", localFileName: "dl_\(Int(Date().timeIntervalSince1970))", category: .software, engine: .wkDownload, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
         items.insert(item, at: 0)
-        let obs = dl.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
-            DispatchQueue.main.async {
-                guard let s = self, let i = s.items.firstIndex(where: { $0.id == item.id }) else { return }
-                s.items[i].progress = min(0.99, prog.fractionCompleted); s.items[i].downloadedBytes = prog.completedUnitCount
-                if prog.totalUnitCount > 0 { s.items[i].totalBytes = prog.totalUnitCount }
-            }
+        wkStats[objID] = (Date(), 0, 0)
+        let o1 = dl.progress.observe(\.completedUnitCount, options: [.new]) { [weak self, weak dl] _, _ in
+            if let dl = dl { DispatchQueue.main.async { self?.updateWKProgress(id: item.id, download: dl) } }
         }
-        wkDLs[ObjectIdentifier(dl)] = (dl, item.id, obs)
+        let o2 = dl.progress.observe(\.fractionCompleted, options: [.new]) { [weak self, weak dl] _, _ in
+            if let dl = dl { DispatchQueue.main.async { self?.updateWKProgress(id: item.id, download: dl) } }
+        }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self, weak dl] _ in
+            if let dl = dl { DispatchQueue.main.async { self?.updateWKProgress(id: item.id, download: dl) } }
+        }
+        wkDLs[objID] = (dl, item.id, [o1, o2], timer)
     }
+
+    private func updateWKProgress(id: UUID, download: WKDownload) {
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].status == .downloading else { return }
+        let objID = ObjectIdentifier(download), prog = download.progress
+        var expected = wkExpected[objID] ?? items[i].totalBytes
+        if expected <= 0 && prog.totalUnitCount > 1024 { expected = prog.totalUnitCount; wkExpected[objID] = expected }
+        var completed: Int64 = 0
+        if prog.totalUnitCount > 1024 || prog.completedUnitCount > 1024 {
+            completed = max(0, prog.completedUnitCount)
+        } else if let dst = wkDest[objID] {
+            let fm = FileManager.default
+            if let sz = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? Int64), sz > 0 { completed = sz }
+            else if let sz = (try? fm.attributesOfItem(atPath: dst.path + ".download")[.size] as? Int64), sz > 0 { completed = sz }
+        }
+        if completed == 0 && expected > 1024 && prog.fractionCompleted > 0 {
+            completed = Int64(Double(expected) * min(0.99, prog.fractionCompleted))
+        }
+        let now = Date(); var speed = items[i].speedBytesPerSec
+        if let prev = wkStats[objID] {
+            let dt = now.timeIntervalSince(prev.0)
+            if dt >= 0.35 && completed > prev.1 {
+                let raw = Double(completed - prev.1) / dt
+                speed = prev.2 > 0 ? (prev.2 * 0.4 + raw * 0.6) : raw
+                wkStats[objID] = (now, completed, speed)
+            } else if let tp = prog.throughput, tp > 0 && speed <= 0 {
+                speed = Double(tp); wkStats[objID] = (prev.0, prev.1, speed)
+            } else if dt > 4.0 && completed == prev.1 {
+                speed = 0; wkStats[objID] = (now, completed, 0)
+            }
+        } else { wkStats[objID] = (now, completed, 0) }
+        if completed > 0 { items[i].downloadedBytes = completed }
+        if expected > 0 { items[i].totalBytes = expected }
+        items[i].progress = (expected > 0 && completed > 0) ? min(0.99, Double(completed) / Double(expected)) : min(0.99, max(0, prog.fractionCompleted))
+        items[i].speedBytesPerSec = speed
+        items[i].statusNote = nil
+    }
+
+    private func cleanupWK(_ objID: ObjectIdentifier) -> UUID? {
+        wkStats.removeValue(forKey: objID)
+        wkExpected.removeValue(forKey: objID)
+        wkDest.removeValue(forKey: objID)
+        guard let e = wkDLs.removeValue(forKey: objID) else { return nil }
+        e.2.forEach { $0.invalidate() }
+        e.3.invalidate()
+        return e.1
+    }
+
     func download(_ dl: WKDownload, decideDestinationUsing resp: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let objID = ObjectIdentifier(dl)
         let dest = AvFile.uniqueURL(in: dlDir, filename: AvFile.resolveFilename(response: resp, url: resp.url, fallback: suggestedFilename))
         let cat = AvFile.category(filename: dest.lastPathComponent, mime: resp.mimeType)
+        let expLen = resp.expectedContentLength
         DispatchQueue.main.async {
-            if let e = self.wkDLs[ObjectIdentifier(dl)], let i = self.items.firstIndex(where: { $0.id == e.1 }) {
-                self.items[i].title = dest.lastPathComponent; self.items[i].localFileName = dest.lastPathComponent; self.items[i].category = cat
-                let ext = dest.pathExtension.isEmpty ? "FILE" : dest.pathExtension.uppercased(); self.items[i].format = ext; self.items[i].qualityLabel = ext
-                if resp.expectedContentLength > 0 { self.items[i].totalBytes = resp.expectedContentLength }
+            self.wkDest[objID] = dest
+            if expLen > 0 { self.wkExpected[objID] = expLen }
+            if let e = self.wkDLs[objID], let i = self.items.firstIndex(where: { $0.id == e.1 }) {
+                let ext = dest.pathExtension.isEmpty ? "FILE" : dest.pathExtension.uppercased()
+                self.items[i].title = dest.lastPathComponent
+                self.items[i].localFileName = dest.lastPathComponent
+                self.items[i].category = cat
+                self.items[i].format = ext
+                self.items[i].qualityLabel = ext
+                self.items[i].statusNote = nil
+                if expLen > 0 { self.items[i].totalBytes = expLen }
             }
             completionHandler(dest)
         }
     }
+
     func downloadDidFinish(_ dl: WKDownload) {
         DispatchQueue.main.async {
-            guard let e = self.wkDLs.removeValue(forKey: ObjectIdentifier(dl)) else { return }; e.2?.invalidate()
-            guard let i = self.items.firstIndex(where: { $0.id == e.1 }) else { return }
+            guard let id = self.cleanupWK(ObjectIdentifier(dl)), let i = self.items.firstIndex(where: { $0.id == id }) else { return }
             let sz = (try? FileManager.default.attributesOfItem(atPath: self.fileURL(for: self.items[i]).path)[.size] as? Int64) ?? 0
             self.items[i].status = .completed; self.items[i].progress = 1; self.items[i].speedBytesPerSec = 0; self.items[i].statusNote = nil
             if sz > 0 { self.items[i].downloadedBytes = sz; self.items[i].totalBytes = sz }
-            try? FileManager.default.removeItem(at: self.resumeURL(e.1)); self.promptSaveItem = self.items[i]
+            try? FileManager.default.removeItem(at: self.resumeURL(id)); self.promptSaveItem = self.items[i]
         }
     }
+
     func download(_ dl: WKDownload, didFailWithError err: Error, resumeData: Data?) {
         DispatchQueue.main.async {
-            guard let e = self.wkDLs.removeValue(forKey: ObjectIdentifier(dl)) else { return }; e.2?.invalidate()
-            if let rd = resumeData { try? rd.write(to: self.resumeURL(e.1)) }
-            guard let i = self.items.firstIndex(where: { $0.id == e.1 }) else { return }
+            guard let id = self.cleanupWK(ObjectIdentifier(dl)) else { return }
+            if let rd = resumeData { try? rd.write(to: self.resumeURL(id)) }
+            guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
             self.items[i].speedBytesPerSec = 0; self.items[i].status = avIsNetErr(err) ? .waitingForNetwork : .paused
             self.items[i].statusNote = avIsNetErr(err) ? "Connection lost — auto-resumes" : "Interrupted — tap Resume"
             self.items[i].errorMessage = err.localizedDescription
         }
     }
+
 
     // blob: & data: URLs
     func saveDataURL(_ dataUrl: String, name: String) {
@@ -902,7 +1003,8 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     // Unified Controls
     func startVideo(_ opt: AvDetectedVideo, webView: WKWebView) {
         primaryUA = webView.customUserAgent ?? AvScripts.desktopUA
-        let ext = opt.format == "WEBM" ? "webm" : "mp4", suf = opt.targetCompressHeight.map { "_\($0)p" } ?? ""
+        let ext = opt.format == "WEBM" ? "webm" : (opt.format == "MKV" ? "mkv" : "mp4")
+        let suf = opt.targetCompressHeight.map { "_\($0)p" } ?? ""
         let name = "\(AvFile.sanitize(String(opt.title.prefix(40))))\(suf)_\(Int(Date().timeIntervalSince1970)).\(ext)"
         let item = AvDownloadItem(title: opt.title.isEmpty ? "Video" : opt.title, qualityLabel: opt.targetCompressHeight != nil ? "\(opt.qualityLabel) (Compressed)" : opt.qualityLabel, sourceURL: opt.url, refererURL: opt.referer, format: opt.format, localFileName: name, category: .video, engine: .video, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: opt.estimatedBytes ?? 0, speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: opt.targetCompressHeight)
         items.insert(item, at: 0); launchVideo(item.id)
@@ -925,6 +1027,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             } else {
                 kv.value.0.cancel { _ in }
             }
+            _ = cleanupWK(kv.key)
         }
     }
 
@@ -1017,7 +1120,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
     private func compressIfNeeded(_ input: URL, targetH: Int?, id: UUID) async -> URL {
-        guard let h = targetH, AvMediaValidator.inspectFile(input) != .mpegTS, input.pathExtension.lowercased() != "ts" else { return input }
+        guard let h = targetH, !AvFile.needsVLC(input), AvMediaValidator.inspectFile(input) != .mpegTS, input.pathExtension.lowercased() != "ts" else { return input }
         let preset = h >= 1080 ? AVAssetExportPreset1920x1080 : h >= 720 ? AVAssetExportPreset1280x720 : h >= 480 ? AVAssetExportPreset640x480 : h >= 360 ? AVAssetExportPresetMediumQuality : AVAssetExportPresetLowQuality
         guard let exp = AVAssetExportSession(asset: AVURLAsset(url: input), presetName: preset) else { return input }
         let out = input.deletingLastPathComponent().appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_c\(h)p.mp4")
@@ -1039,13 +1142,16 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private func finalizeVideo(_ url: URL) throws -> URL {
         let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
         if sz < 4096 { try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Empty/blocked video. Tap Refresh.") }
+        if url.pathExtension.lowercased() == "mkv" { return url }
         switch AvMediaValidator.inspectFile(url) {
         case .invalidHTML: try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Server sent HTML instead of video.")
         case .mpegTS:
             if url.pathExtension.lowercased() != "ts" { let t = url.deletingPathExtension().appendingPathExtension("ts"); try? FileManager.default.removeItem(at: t); try FileManager.default.moveItem(at: url, to: t); return t }
             return url
         case .webm:
-            if url.pathExtension.lowercased() != "webm" { let w = url.deletingPathExtension().appendingPathExtension("webm"); try? FileManager.default.removeItem(at: w); try FileManager.default.moveItem(at: url, to: w); return w }
+            if url.pathExtension.lowercased() != "webm" && url.pathExtension.lowercased() != "mkv" {
+                let w = url.deletingPathExtension().appendingPathExtension("webm"); try? FileManager.default.removeItem(at: w); try FileManager.default.moveItem(at: url, to: w); return w
+            }
             return url
         default: return url
         }
@@ -1284,7 +1390,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         configureScripts()
         webView.navigationDelegate = self; webView.uiDelegate = self; webView.scrollView.delegate = self
         webView.allowsBackForwardNavigationGestures = true; webView.isOpaque = false; webView.backgroundColor = .systemBackground
-        webView.customUserAgent = mobile ? nil : AvScripts.desktopUA
+        webView.customUserAgent = nil
         obs = [
             webView.observe(\.canGoBack, options: [.new]) { [weak self] w, _ in DispatchQueue.main.async { self?.canGoBack = w.canGoBack } },
             webView.observe(\.canGoForward, options: [.new]) { [weak self] w, _ in DispatchQueue.main.async { self?.canGoForward = w.canGoForward } },
@@ -1306,14 +1412,13 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func configureScripts() {
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
         webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = !isPopBlock; webView.configuration.preferences.isElementFullscreenEnabled = true
-        if !isMobile { ucc.addUserScript(WKUserScript(source: AvScripts.desktopJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
-        ucc.addUserScript(WKUserScript(source: AvScripts.fullscreenJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        ucc.addUserScript(WKUserScript(source: AvScripts.universalDLJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        if isPopBlock { ucc.addUserScript(WKUserScript(source: AvScripts.popUpJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
+        ucc.addUserScript(WKUserScript(source: AvScripts.universalDLJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if isPopBlock { ucc.addUserScript(WKUserScript(source: AvScripts.popUpJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)) }
         if isAdBlock {
-            ucc.addUserScript(WKUserScript(source: AvScripts.adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            ucc.addUserScript(WKUserScript(source: AvScripts.adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             AvAdBlockerEngine.shared.prepare { [weak self] l in guard let s = self, s.isAdBlock, let l = l else { return }; s.webView.configuration.userContentController.add(l) }
         }
+        ucc.addUserScript(WKUserScript(source: AvScripts.fullscreenJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: AvScripts.snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: AvScripts.videoOverlayJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
     }
@@ -1372,9 +1477,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     private func buildReq(_ u: URL) -> URLRequest {
         var fu = u
         if !isMobile, var c = URLComponents(url: u, resolvingAgainstBaseURL: false), let h = c.host, h.lowercased().hasPrefix("m.") { c.host = "www." + h.dropFirst(2); if let nu = c.url { fu = nu } }
-        var r = URLRequest(url: fu)
-        if !isMobile { r.setValue(AvScripts.desktopUA, forHTTPHeaderField: "User-Agent"); r.setValue("?0", forHTTPHeaderField: "Sec-CH-UA-Mobile"); r.setValue("\"Windows\"", forHTTPHeaderField: "Sec-CH-UA-Platform") }
-        return r
+        return URLRequest(url: fu)
     }
     func loadInput(_ raw: String) {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
@@ -1389,7 +1492,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func goBackOrHome() { if webView.canGoBack { webView.goBack() } else { goHome() } }
     func applyDark(_ on: Bool) { isDark = on; if !isStartPage { webView.evaluateJavaScript(on ? AvScripts.darkOnJS : AvScripts.darkOffJS, completionHandler: nil) } }
     func applyMobile(_ on: Bool) {
-        isMobile = on; webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .mobile : .desktop; webView.customUserAgent = on ? nil : AvScripts.desktopUA; configureScripts()
+        isMobile = on; webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .mobile : .desktop; webView.customUserAgent = nil; configureScripts()
         if !isStartPage { detectedVideos.removeAll(); if let u = webView.url { webView.load(buildReq(u)) } else { webView.reload() } }
     }
     func captureTabSnapshot() {
@@ -1452,6 +1555,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         preferences.preferredContentMode = isMobile ? .mobile : .desktop; preferences.allowsContentJavaScript = true
         if nav.shouldPerformDownload { decisionHandler(.download, preferences); return }
         if let u = nav.request.url {
+            if AvAdBlockerEngine.isCaptchaURL(u) || u.scheme == "about" { decisionHandler(.allow, preferences); return }
             let main = nav.targetFrame?.isMainFrame ?? false, h = (u.host ?? "").lowercased()
             if !main && isAdBlock && AvAdBlockerEngine.isAdURL(u) { DispatchQueue.main.async { self.onBlockedAd?() }; decisionHandler(.cancel, preferences); return }
             if main && isPopBlock && AvAdBlockerEngine.isAdURL(u) && h != userHost && !AvFile.isDownloadableURL(u) { DispatchQueue.main.async { self.onBlockedPopup?(h) }; decisionHandler(.cancel, preferences); return }
