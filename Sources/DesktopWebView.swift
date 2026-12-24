@@ -23,21 +23,22 @@ final class BrowserTab: ObservableObject, Identifiable {
     init(initialURL: URL? = nil, onOpenNewTab: @escaping (URL) -> Void) {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.websiteDataStore = .default()
 
-        // Inject desktop stealth script before any website JS runs
-        // Keep zero WKScriptMessageHandlers so window.webkit.messageHandlers stays hidden
+        // Inject only into the main frame so verification iframes (Cloudflare Turnstile, etc.) stay untouched.
         let userScript = WKUserScript(
             source: DesktopStealthScript.script,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         )
         config.userContentController.addUserScript(userScript)
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = DesktopStealthScript.macOSSafariUserAgent
+        // Use iOS WebKit's native User-Agent alongside preferredContentMode = .desktop to avoid UA mismatches.
+        webView.customUserAgent = nil
         webView.allowsBackForwardNavigationGestures = true
         self.webView = webView
 
@@ -183,11 +184,35 @@ final class BrowserTab: ObservableObject, Identifiable {
 }
 
 final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private static let verificationHosts = [
+        "challenges.cloudflare.com",
+        "cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "arkoselabs.com",
+        "funcaptcha.com"
+    ]
+
     private let onOpenNewTab: (URL) -> Void
     private var lastRewrittenHost: String?
 
     init(onOpenNewTab: @escaping (URL) -> Void) {
         self.onOpenNewTab = onOpenNewTab
+    }
+
+    private static func isVerificationURL(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        if verificationHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            return true
+        }
+        let path = url.path.lowercased()
+        if path.hasPrefix("/cdn-cgi/") {
+            return true
+        }
+        if (host == "google.com" || host.hasSuffix(".google.com")) && path.contains("/recaptcha") {
+            return true
+        }
+        return false
     }
 
     func webView(
@@ -196,6 +221,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         preferences: WKWebpagePreferences,
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
+        preferences.allowsContentJavaScript = true
         preferences.preferredContentMode = .desktop
 
         guard let url = navigationAction.request.url,
@@ -204,9 +230,33 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
 
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+
+        // Allow internal blank/srcdoc frames needed by Cloudflare Turnstile and other verification widgets.
+        if scheme == "about" {
+            let raw = url.absoluteString.lowercased()
+            if raw == "about:blank" || raw == "about:srcdoc" {
+                decisionHandler(.allow, preferences)
+                return
+            }
+            decisionHandler(.cancel, preferences)
+            return
+        }
+
+        if !isMainFrame && (scheme == "blob" || scheme == "data") {
+            decisionHandler(.allow, preferences)
+            return
+        }
+
         // Block mobile app deep-link schemes (youtube://, instagram://, etc.)
         guard scheme == "http" || scheme == "https" else {
             decisionHandler(.cancel, preferences)
+            return
+        }
+
+        // Allow verification requests without host rewriting.
+        if Self.isVerificationURL(url) {
+            decisionHandler(.allow, preferences)
             return
         }
 
@@ -223,14 +273,17 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         decisionHandler(.allow, preferences)
     }
 
-    // Open target="_blank" links in a new desktop tab
+    // Open target="_blank" HTTP(S) links in a new desktop tab
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+        if navigationAction.targetFrame == nil,
+           let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
             Task { @MainActor in
                 self.onOpenNewTab(url)
             }
