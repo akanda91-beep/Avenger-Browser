@@ -4,6 +4,11 @@ options:
   deploymentTarget:
     iOS: "16.0"
 
+packages:
+  VLCKitSPM:
+    url: https://github.com/tylerjonesio/vlckit-spm
+    from: 3.6.0
+
 targets:
   DesktopBrowser:
     type: application
@@ -12,10 +17,13 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
+    dependencies:
+      - package: VLCKitSPM
+        product: VLCKitSPM
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: Jarvis Browser
+        CFBundleDisplayName: Avenger Browser
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -32,7 +40,7 @@ targets:
           NSAllowsArbitraryLoads: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSPhotoLibraryAddUsageDescription: "Jarvis Browser needs permission to save downloaded pictures and full webpage screenshots to your Photos gallery."
+        NSPhotoLibraryAddUsageDescription: "Avenger Browser needs permission to save downloaded pictures and full webpage screenshots to your Photos gallery."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.desktopbrowser.app
