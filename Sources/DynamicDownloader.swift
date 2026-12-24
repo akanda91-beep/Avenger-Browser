@@ -83,6 +83,8 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
     private var didFinish = false
     private var lastReportTime = Date()
     private var lastReportBytes: Int64 = 0
+    private var smoothedSpeed: Double = 0
+    private var didEmitFirstData = false
     private var lastPersistTime = Date()
     private var session: URLSession?
     private var stallTimer: DispatchSourceTimer?
@@ -136,18 +138,27 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
+                let initialWritten = preparedLedger.segments.reduce(0) { $0 + $1.written }
+                let initialTotal = preparedLedger.totalSize
+
                 lock.lock()
                 self.ledger = preparedLedger
                 self.nextSegID = (preparedLedger.segments.map(\.id).max() ?? -1) + 1
-                self.lastReportBytes = preparedLedger.segments.reduce(0) { $0 + $1.written }
+                self.lastReportBytes = initialWritten
                 self.lastReportTime = Date()
+                self.smoothedSpeed = 0
+                self.didEmitFirstData = false
                 self.session = urlSession
                 self.continuation = cont
                 persistLedgerLocked()
                 let sched = scheduleLocked()
+                let initialActive = activeTasks.count
                 lock.unlock()
 
                 startStallTimer()
+                if !sched.allDone {
+                    onProgress(initialWritten, initialTotal, 0, initialActive)
+                }
                 for t in sched.toResume { t.resume() }
                 if sched.allDone { finishAndMerge() }
             }
@@ -384,7 +395,7 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
             let fh = try FileHandle(forWritingTo: fileURL)
             try fh.truncate(atOffset: UInt64(seg.written))
             try fh.seek(toOffset: UInt64(seg.written))
-            fileHandles[segID]?.closeFile()
+            try? fileHandles[segID]?.close()
             fileHandles[segID] = fh
             lastByteTimeBySeg[segID] = Date()
             lock.unlock()
@@ -475,12 +486,20 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         }
 
         let dt = now.timeIntervalSince(lastReportTime)
-        if dt >= 0.25 || allDone {
+        let shouldEmitFirst = !didEmitFirstData && !chunk.isEmpty
+        if shouldEmitFirst || dt >= 0.4 || allDone {
             let writtenTotal = cur.segments.reduce(0) { $0 + $1.written }
-            let spd = Double(max(0, writtenTotal - lastReportBytes)) / max(0.05, dt)
+            let deltaBytes = max(0, writtenTotal - lastReportBytes)
+            if deltaBytes > 0 {
+                let instantSpeed = Double(deltaBytes) / max(0.15, dt)
+                smoothedSpeed = smoothedSpeed > 0
+                    ? (smoothedSpeed * 0.65 + instantSpeed * 0.35)
+                    : instantSpeed
+                didEmitFirstData = true
+            }
             lastReportBytes = writtenTotal
             lastReportTime = now
-            emitProgress = (writtenTotal, cur.totalSize, spd, activeTasks.count)
+            emitProgress = (writtenTotal, cur.totalSize, smoothedSpeed, activeTasks.count)
         }
         lock.unlock()
 
@@ -668,9 +687,14 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         guard let h = header?.trimmingCharacters(in: .whitespaces),
               h.lowercased().hasPrefix("bytes ") else { return nil }
         let slash = h.dropFirst(6).split(separator: "/")
-        guard slash.count == 2, let total = Int64(slash[1]) else { return nil }
+        guard slash.count == 2 else { return nil }
+        let totalStr = slash[1].trimmingCharacters(in: .whitespaces)
+        guard let total = Int64(totalStr), total > 0 else { return nil }
         let dash = slash[0].split(separator: "-")
-        guard dash.count == 2, let start = Int64(dash[0]), let end = Int64(dash[1]) else { return nil }
+        guard dash.count == 2 else { return nil }
+        let startStr = dash[0].trimmingCharacters(in: .whitespaces)
+        let endStr = dash[1].trimmingCharacters(in: .whitespaces)
+        guard let start = Int64(startStr), let end = Int64(endStr), start >= 0, end >= start else { return nil }
         return (start, end, total)
     }
 
