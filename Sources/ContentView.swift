@@ -308,7 +308,7 @@ private final class AvAdBlockerEngine {
         }
         rules.append(["trigger": ["url-filter": ".*"], "action": ["type": "css-display-none", "selector": ".adsbygoogle,ins.adsbygoogle,iframe[src*='doubleclick'],iframe[src*='exoclick'],iframe[src*='juicyads'],iframe[src*='adsterra'],iframe[src*='popads'],[id^='google_ads_'],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker"]])
         guard let data = try? JSONSerialization.data(withJSONObject: rules), let json = String(data: data, encoding: .utf8) else { finish(nil); return }
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "AvengerAdRulesV7", encodedContentRuleList: json) { [weak self] l, _ in self?.finish(l) }
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "AvengerAdRulesV8", encodedContentRuleList: json) { [weak self] l, _ in self?.finish(l) }
     }
     private func finish(_ l: WKContentRuleList?) {
         DispatchQueue.main.async { self.ruleList = l; self.busy = false; let c = self.pending; self.pending.removeAll(); c.forEach { $0(l) } }
@@ -349,7 +349,10 @@ private enum AvScripts {
     (function(){if(window.__avO)return;window.__avO=1;var wid='__avenger_floating_dl_wrap',av=null;function ia(v){try{return!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads,[class*="preroll"],[id*="preroll"],[class*="vast-"]'))}catch(e){return false}}function ip(v){try{var cs=getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.1)return false;var r=v.getBoundingClientRect();if(r.width<180||r.height<100||r.bottom<=40||r.top>=innerHeight-40)return false;var d=(v.duration&&isFinite(v.duration))?v.duration:0;if(v.muted&&v.loop&&!v.controls&&(d===0||d<18))return false;return(v.videoWidth>=160&&v.videoHeight>=90)||((v.readyState>=2||v.currentTime>0||!v.paused)&&!!(v.currentSrc||v.src||v.querySelector('source[src]')))}catch(e){return false}}function sc(){try{if(window.ytInitialPlayerResponse&&window.__avYT)window.__avYT(window.ytInitialPlayerResponse)}catch(e){}try{if(performance&&performance.getEntriesByType)performance.getEntriesByType('resource').slice(-60).forEach(function(e){var m=e&&e.name&&window.__avClassify?window.__avClassify(e.name):null;if(m&&window.__avReport)window.__avReport(m.url,m.quality,m.format,document.title,e.decodedBodySize||e.encodedBodySize||e.transferSize||0,0,false)})}catch(e){}var b=null,ms=-1;Array.from(document.querySelectorAll('video')).forEach(function(v){try{var d=(v.duration&&isFinite(v.duration))?v.duration:0,ab=ia(v),sr=[];if(v.currentSrc)sr.push({s:v.currentSrc,l:v.videoHeight?v.videoHeight+'p':''});if(v.src)sr.push({s:v.src,l:v.videoHeight?v.videoHeight+'p':''});v.querySelectorAll('source').forEach(function(x){if(x.src)sr.push({s:x.src,l:x.getAttribute('label')||x.getAttribute('size')||''})});sr.forEach(function(it){if(it.s&&it.s.indexOf('blob:')!==0&&window.__avReport){var c=window.__avClassify?window.__avClassify(it.s):null;window.__avReport(it.s,it.l||(c?c.quality:'Direct Video'),c?c.format:(it.s.toLowerCase().indexOf('.m3u8')>-1?'HLS':'MP4'),document.title,0,d,ab)}});if(ip(v)){var r=v.getBoundingClientRect(),q=(r.width*r.height)+(!v.paused?2e6:0)+(d>=30?3e6:0)-(ab?6e6:0);if(q>ms){ms=q;b=v}}}catch(e){}});av=b;if(window.top===window)rb(b)}window.__avengerResetAndRescan=function(){if(window.__avClearSeen)window.__avClearSeen();sc();document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow.postMessage({__avRescan:true},'*')}catch(e){}})};addEventListener('message',function(e){if(e&&e.data&&e.data.__avRescan)window.__avengerResetAndRescan()});function mb(h,t,c){var b=document.createElement('button');b.type='button';b.title=t;b.innerHTML=h;b.style.cssText='display:inline-flex;align-items:center;justify-content:center;'+(c?'width:32px;height:32px;font-size:14px;':'padding:6px 13px;font-size:13px;')+'border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.84);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-family:-apple-system,sans-serif;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,0.45);cursor:pointer';return b}function eb(){var w=document.getElementById(wid);if(w)return w;w=document.createElement('div');w.id=wid;w.style.cssText='position:fixed;z-index:2147483647;display:none;align-items:center;gap:6px;user-select:none';var dl=mb('<span style="font-size:14px;margin-right:4px">&#8595;</span>Download','Download Video',false);dl.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();sc();if(window.__avPost)window.__avPost({type:'openPicker',title:document.title||'Video',videoHeight:(av&&av.videoHeight)||0,activeSrc:(av&&(av.currentSrc||av.src))||'',activeDuration:(av&&isFinite(av.duration))?av.duration:0})},true);var rf=mb('&#8635;','Refresh video (skip ad)',true);rf.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();rf.innerHTML='&#10003;';if(window.__avPost)window.__avPost({type:'clearStreams'});setTimeout(function(){window.__avengerResetAndRescan();setTimeout(function(){rf.innerHTML='&#8635;'},650)},120)},true);var fs=mb('&#9974;','Full-Screen Video',true);fs.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen()},true);w.appendChild(dl);w.appendChild(rf);w.appendChild(fs);(document.body||document.documentElement).appendChild(w);return w}function rb(v){var w=eb();if(!v||document.fullscreenElement||document.webkitFullscreenElement){w.style.display='none';return}var r=v.getBoundingClientRect();w.style.top=(r.top<46?Math.max(8,r.top+10):Math.max(8,r.top-38))+'px';w.style.right=Math.max(10,innerWidth-r.right+10)+'px';w.style.display='inline-flex'}setInterval(sc,1000);addEventListener('scroll',sc,{passive:true});document.addEventListener('play',sc,true);document.addEventListener('canplay',sc,true);sc()})();
     """#
 
-    static let darkOnJS = "(function(){if(document.getElementById('av-dk'))return;var bg=getComputedStyle(document.body||document.documentElement).backgroundColor;if(bg&&bg!=='rgba(0, 0, 0, 0)'&&bg!=='transparent'){var m=bg.match(/\\d+/g);if(m&&m.length>=3&&(0.299*+m[0]+0.587*+m[1]+0.114*+m[2])<120)return}var s=document.createElement('style');s.id='av-dk';s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#121212!important}img,video,picture,canvas,iframe,[style*=\"background-image\"]{filter:invert(1) hue-rotate(180deg)!important}';(document.head||document.documentElement).appendChild(s)})();"
+    // Fixed dark mode: checks both body & html, avoids triple-inverting videos & keeps floating Download bar dark
+    static let darkOnJS = #"""
+    (function(){if(document.getElementById('av-dk'))return;function dk(el){if(!el)return null;var bg=getComputedStyle(el).backgroundColor||'';if(!bg||bg==='transparent'||/rgba\([^)]*,\s*0(\.0+)?\s*\)/i.test(bg))return null;var m=bg.match(/\d+/g);if(!m||m.length<3)return null;return(0.299*+m[0]+0.587*+m[1]+0.114*+m[2])<120}var d=dk(document.body);if(d===null)d=dk(document.documentElement);if(d===true)return;var s=document.createElement('style');s.id='av-dk';s.textContent='html{filter:invert(1) hue-rotate(180deg)!important;background:#121212!important}img,video,picture,canvas,iframe,#__avenger_floating_dl_wrap{filter:invert(1) hue-rotate(180deg)!important}picture img,video *,#__avenger_floating_dl_wrap *{filter:none!important}';(document.head||document.documentElement).appendChild(s)})();
+    """#
     static let darkOffJS = "var el=document.getElementById('av-dk');if(el)el.remove();"
 }
 
@@ -440,14 +443,14 @@ private final class AvLocalTSServer {
     }
 }
 
-// MARK: - Download Engine
+// MARK: - Download Engine (IDM Dynamic + Single-Stream Fallback + Background + WKDownload + Blobs)
 
 private enum AvDLError: LocalizedError {
     case http(Int), bad(String), encrypted, noSegs
     var errorDescription: String? {
         switch self {
-        case .http(410): return "HTTP 410 (Link expired). Tap Refresh Link."
-        case .http(403): return "HTTP 403 (Blocked). Tap Refresh Link or Resume."
+        case .http(410): return "HTTP 410 (Link expired). Tap Refresh."
+        case .http(403): return "HTTP 403 (Blocked). Tap Refresh or Resume."
         case .http(let c): return "Server returned HTTP \(c)"
         case .bad(let m): return m
         case .encrypted: return "DRM/AES encrypted stream cannot be downloaded."
@@ -594,13 +597,74 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         items.insert(AvDownloadItem(title: title, qualityLabel: "Screenshot", sourceURL: "", refererURL: "", format: ext, localFileName: url.lastPathComponent, category: .image, engine: .localBlob, status: .completed, progress: 1, downloadedBytes: sz, totalBytes: sz, speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil), at: 0)
     }
 
-    // Generic file download (background URLSession)
+    // Generic file download (IDM Dynamic first, background URLSession fallback)
     func startGeneric(url: URL, referer: String, filename: String, mime: String?, expectedBytes: Int64, category: AvCategory) {
         let dest = AvFile.uniqueURL(in: dlDir, filename: filename)
         let ext = dest.pathExtension.isEmpty ? category.rawValue : dest.pathExtension.uppercased()
-        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: "Downloading...", errorMessage: nil, targetCompressHeight: nil)
-        items.insert(item, at: 0); launchBG(item, resumeData: nil)
+        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: nil)
+        items.insert(item, at: 0)
+        launchGenericFast(item)
     }
+
+    private func launchGenericFast(_ item: AvDownloadItem) {
+        let id = item.id
+        guard videoTasks[id] == nil else { return }
+        guard let u = URL(string: item.sourceURL) else { launchBG(item, resumeData: nil); return }
+        let dst = dlDir.appendingPathComponent(item.localFileName)
+        videoTasks[id] = Task { [weak self] in
+            guard let self = self else { return }
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], isVideo: false)
+            let dyn = AvDynamicDownloader(
+                request: req, destinationURL: dst, partDir: self.partDir, id: id, maxConnections: 6, validateMedia: false,
+                onProgress: { [weak self] w, e, spd, workers in
+                    DispatchQueue.main.async {
+                        guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        s.items[i].downloadedBytes = w; s.items[i].totalBytes = e; s.items[i].speedBytesPerSec = spd
+                        if e > 0 { s.items[i].progress = min(0.98, Double(w) / Double(e)) }
+                        s.items[i].statusNote = workers > 1 ? "IDM Turbo (\(workers) streams)" : nil
+                    }
+                },
+                onMerging: { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        s.items[i].status = .merging; s.items[i].progress = 0.99; s.items[i].statusNote = "Combining chunks..."
+                    }
+                }
+            )
+            do {
+                if try await dyn.download() {
+                    let sz = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int64) ?? 0
+                    await MainActor.run {
+                        if let i = self.items.firstIndex(where: { $0.id == id }) {
+                            self.items[i].status = .completed; self.items[i].progress = 1
+                            self.items[i].statusNote = nil; self.items[i].errorMessage = nil; self.items[i].speedBytesPerSec = 0
+                            if sz > 0 { self.items[i].downloadedBytes = sz; self.items[i].totalBytes = sz }
+                            self.promptSaveItem = self.items[i]
+                        }
+                        self.videoTasks.removeValue(forKey: id)
+                    }
+                } else {
+                    await MainActor.run { self.videoTasks.removeValue(forKey: id); self.launchBG(item, resumeData: nil) }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .downloading { self.items[i].status = .paused; self.items[i].speedBytesPerSec = 0 }
+                    self.videoTasks.removeValue(forKey: id)
+                }
+            } catch {
+                await MainActor.run {
+                    self.videoTasks.removeValue(forKey: id)
+                    if let i = self.items.firstIndex(where: { $0.id == id }) {
+                        self.items[i].speedBytesPerSec = 0
+                        self.items[i].status = avIsNetErr(error) ? .waitingForNetwork : .paused
+                        self.items[i].statusNote = avIsNetErr(error) ? "Connection lost — auto-resumes" : "Paused — tap Resume"
+                        self.items[i].errorMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
     private func launchBG(_ item: AvDownloadItem, resumeData: Data?) {
         let id = item.id
         if let rd = resumeData {
@@ -609,7 +673,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         guard let u = URL(string: item.sourceURL) else { return }
         Task {
-            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0])
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], isVideo: false)
             await MainActor.run {
                 let t = self.bgSession.downloadTask(with: req)
                 self.mapLock.lock(); self.bgMap[t.taskIdentifier] = id; self.bgTasks[id] = t; self.mapLock.unlock(); t.resume()
@@ -750,7 +814,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
     func saveRemoteImageToPhotos(url: URL, referer: String, done: @escaping (Bool, String) -> Void) {
         Task {
-            let req = await buildReq(url, ref: referer, prof: AvBypass.all(primaryUA)[0])
+            let req = await buildReq(url, ref: referer, prof: AvBypass.all(primaryUA)[0], isVideo: false)
             guard let (data, resp) = try? await URLSession.shared.data(for: req), !data.isEmpty else {
                 await MainActor.run { done(false, "Image download failed") }; return
             }
@@ -843,36 +907,76 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let item = AvDownloadItem(title: opt.title.isEmpty ? "Video" : opt.title, qualityLabel: opt.targetCompressHeight != nil ? "\(opt.qualityLabel) (Compressed)" : opt.qualityLabel, sourceURL: opt.url, refererURL: opt.referer, format: opt.format, localFileName: name, category: .video, engine: .video, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: opt.estimatedBytes ?? 0, speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: opt.targetCompressHeight)
         items.insert(item, at: 0); launchVideo(item.id)
     }
-    func pause(_ id: UUID) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        let eng = items[i].engine
-        items[i].status = .paused; items[i].speedBytesPerSec = 0; items[i].statusNote = "Paused — tap Resume"
-        if eng == .video { videoTasks[id]?.cancel(); videoTasks.removeValue(forKey: id) }
-        else if eng == .background {
-            mapLock.lock(); let t = bgTasks.removeValue(forKey: id); mapLock.unlock()
-            t?.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
-        } else if eng == .wkDownload, let kv = wkDLs.first(where: { $0.value.1 == id }) {
-            kv.value.0.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
+
+    private func stopActiveTasks(for id: UUID, saveResume: Bool) {
+        videoTasks[id]?.cancel()
+        videoTasks.removeValue(forKey: id)
+        mapLock.lock()
+        let bgTask = bgTasks.removeValue(forKey: id)
+        mapLock.unlock()
+        if saveResume {
+            bgTask?.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
+        } else {
+            bgTask?.cancel()
+        }
+        if let kv = wkDLs.first(where: { $0.value.1 == id }) {
+            if saveResume {
+                kv.value.0.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
+            } else {
+                kv.value.0.cancel { _ in }
+            }
         }
     }
+
+    func pause(_ id: UUID) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        if [.downloading, .merging, .converting, .waitingForNetwork].contains(items[i].status) {
+            items[i].status = .paused; items[i].speedBytesPerSec = 0; items[i].statusNote = "Paused — tap Resume"
+        }
+        stopActiveTasks(for: id, saveResume: true)
+    }
+
     func resume(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         let item = items[i]
         items[i].status = .downloading; items[i].errorMessage = nil; items[i].statusNote = "Resuming..."
-        if item.engine == .video { guard videoTasks[id] == nil else { return }; launchVideo(id) }
-        else if item.engine == .background { launchBG(item, resumeData: try? Data(contentsOf: resumeURL(id))) }
-        else if item.engine == .wkDownload {
+        if item.engine == .video {
+            guard videoTasks[id] == nil else { return }
+            launchVideo(id)
+        } else if item.engine == .background {
+            if AvDynamicDownloader.hasLedger(in: partDir, id: id) { launchGenericFast(item) }
+            else if let rd = try? Data(contentsOf: resumeURL(id)) { launchBG(item, resumeData: rd) }
+            else { launchGenericFast(item) }
+        } else if item.engine == .wkDownload {
             if let rd = try? Data(contentsOf: resumeURL(id)), let wv = activeWebView {
                 wv.resumeDownload(fromResumeData: rd) { [weak self] dl in
                     DispatchQueue.main.async { self?.items.removeAll { $0.id == id }; self?.attachWKDownload(dl, referer: item.refererURL) }
                 }
-            } else { launchBG(item, resumeData: nil) }
+            } else {
+                launchGenericFast(item)
+            }
         }
     }
-    func cancel(_ id: UUID) { pause(id); clean(id); if let i = items.firstIndex(where: { $0.id == id }) { items[i].status = .cancelled; items[i].statusNote = nil } }
-    func delete(_ item: AvDownloadItem) { pause(item.id); clean(item.id); try? FileManager.default.removeItem(at: fileURL(for: item)); items.removeAll { $0.id == item.id } }
+
+    func cancel(_ id: UUID) {
+        stopActiveTasks(for: id, saveResume: false)
+        clean(id)
+        if let i = items.firstIndex(where: { $0.id == id }) {
+            items[i].status = .cancelled; items[i].speedBytesPerSec = 0; items[i].statusNote = nil
+        }
+    }
+
+    func delete(_ item: AvDownloadItem) {
+        stopActiveTasks(for: item.id, saveResume: false)
+        clean(item.id)
+        try? FileManager.default.removeItem(at: fileURL(for: item))
+        items.removeAll { $0.id == item.id }
+    }
+
     private func clean(_ id: UUID) {
-        try? FileManager.default.removeItem(at: partURL(id)); try? FileManager.default.removeItem(at: resumeURL(id))
+        AvDynamicDownloader.removeWorkspace(in: partDir, id: id)
+        try? FileManager.default.removeItem(at: partURL(id))
+        try? FileManager.default.removeItem(at: resumeURL(id))
         try? FileManager.default.removeItem(at: partDir.appendingPathComponent("HLS_\(id.uuidString)", isDirectory: true))
     }
 
@@ -934,7 +1038,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
     private func finalizeVideo(_ url: URL) throws -> URL {
         let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-        if sz < 4096 { try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Empty/blocked video. Tap Refresh Link.") }
+        if sz < 4096 { try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Empty/blocked video. Tap Refresh.") }
         switch AvMediaValidator.inspectFile(url) {
         case .invalidHTML: try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Server sent HTML instead of video.")
         case .mpegTS:
@@ -946,8 +1050,48 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         default: return url
         }
     }
+
     private func dlDirect(_ u: URL, ref: String, dst: URL, id: UUID) async throws {
-        let p = partURL(id); var lastErr: Error = AvDLError.http(410)
+        let p = partURL(id)
+        let existingSingle = (try? FileManager.default.attributesOfItem(atPath: p.path)[.size] as? Int64) ?? 0
+        let hasDyn = AvDynamicDownloader.hasLedger(in: partDir, id: id)
+
+        if (existingSingle == 0 || hasDyn), let firstProf = AvBypass.all(primaryUA).first {
+            try Task.checkCancellation()
+            let dynReq = await buildReq(u, ref: ref, prof: firstProf)
+            let dyn = AvDynamicDownloader(
+                request: dynReq, destinationURL: dst, partDir: partDir, id: id, maxConnections: 6, validateMedia: true,
+                onProgress: { [weak self] w, e, spd, workers in
+                    DispatchQueue.main.async {
+                        guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        s.items[i].downloadedBytes = w; s.items[i].totalBytes = e; s.items[i].speedBytesPerSec = spd
+                        if e > 0 { s.items[i].progress = min(0.98, Double(w) / Double(e)) }
+                        s.items[i].statusNote = workers > 1 ? "IDM Turbo (\(workers) streams)" : nil
+                    }
+                },
+                onMerging: { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        s.items[i].status = .merging; s.items[i].progress = 0.99; s.items[i].statusNote = "Combining chunks..."
+                    }
+                }
+            )
+            do {
+                if try await dyn.download() { return }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AvDynamicError.rangeNotSupported {
+                // Fall back to single stream below
+            } catch AvDynamicError.httpStatus(let code) {
+                if hasDyn { throw AvDLError.http(code) }
+            } catch AvDynamicError.invalidMedia(let msg) {
+                throw AvDLError.bad(msg)
+            } catch {
+                if hasDyn { throw error }
+            }
+        }
+
+        var lastErr: Error = AvDLError.http(410)
         for (idx, prof) in AvBypass.all(primaryUA).enumerated() {
             try Task.checkCancellation(); if idx > 0 { await note(id, "Bypass: \(prof.name)...") }
             var r = 0
@@ -973,6 +1117,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         throw lastErr
     }
+
     private func dlHLS(_ u: URL, ref: String, dst: URL, id: UUID) async throws {
         let (d, _) = try await fetchBypass(u, ref: ref)
         guard var txt = String(data: d, encoding: .utf8), txt.contains("#EXTM3U") else { throw AvDLError.bad("Invalid HLS playlist.") }
@@ -1003,7 +1148,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 let su = segs[idx], f = dir.appendingPathComponent("s_\(idx).ts")
                 g.addTask { try Task.checkCancellation(); let raw = try await self.fetchSeg(su, ref: ref, profs: profs, s: s); let cl = AvMediaValidator.cleanSeg(raw); try cl.write(to: f); return Int64(cl.count) }
             }
-            while nxt < min(3, pending.count) { add(pending[nxt]); nxt += 1 }
+            while nxt < min(6, pending.count) { add(pending[nxt]); nxt += 1 }
             for try await b in g {
                 done += 1; sess += b; let tot = existing + sess, prog = min(0.98, Double(done)/Double(total)), spd = Double(sess)/max(0.25, Date().timeIntervalSince(start))
                 await MainActor.run {
@@ -1055,7 +1200,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         throw last
     }
-    private func buildReq(_ u: URL, ref: String, prof: AvBypass) async -> URLRequest {
+    private func buildReq(_ u: URL, ref: String, prof: AvBypass, isVideo: Bool = true) async -> URLRequest {
         var r = URLRequest(url: u)
         r.setValue(prof.ua, forHTTPHeaderField: "User-Agent"); r.setValue("*/*", forHTTPHeaderField: "Accept"); r.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         switch prof.ref {
@@ -1064,7 +1209,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         case .none: break
         }
         if prof.origin, let ru = URL(string: ref), let sc = ru.scheme, let h = ru.host { r.setValue("\(sc)://\(h)", forHTTPHeaderField: "Origin") }
-        if prof.secFetch { r.setValue("video", forHTTPHeaderField: "Sec-Fetch-Dest"); r.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode") }
+        if prof.secFetch && isVideo { r.setValue("video", forHTTPHeaderField: "Sec-Fetch-Dest"); r.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode") }
         if prof.cookies {
             let all: [HTTPCookie] = await withCheckedContinuation { c in DispatchQueue.main.async { WKWebsiteDataStore.default().httpCookieStore.getAllCookies { c.resume(returning: $0) } } }
             let h = (u.host ?? "").lowercased()
@@ -1252,7 +1397,6 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         webView.takeSnapshot(with: WKSnapshotConfiguration()) { [weak self] img, _ in if let img = img { DispatchQueue.main.async { self?.snapshot = img } } }
     }
 
-    /// Captures full scrollable webpage via WKWebView.createPDF (with viewport fallback), saves to Downloads + Photos
     func captureFullPageScreenshot(completion: @escaping (AvScreenshotResult?) -> Void) {
         guard !isStartPage, let manager = dl else { completion(nil); return }
         webView.evaluateJavaScript("if(window.__avSetOverlaysVisible)window.__avSetOverlaysVisible(false);", completionHandler: nil)
@@ -1577,6 +1721,7 @@ private struct AvSettingsSheet: View {
                     Toggle(isOn: $vm.downloadPDFs) { Label("Download PDFs Instead of Viewing", systemImage: "doc.fill") }
                     Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode (Off = Desktop PC)", systemImage: "iphone") }
                     Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
+                    HStack { Label("IDM Turbo Engine", systemImage: "bolt.fill"); Spacer(); Text("Up to 6 streams").font(.caption.bold()).foregroundColor(.green) }
                 }
                 Section {
                     Button(role: .destructive) { vm.history.removeAll() } label: { Label("Clear Browsing History", systemImage: "trash") }
