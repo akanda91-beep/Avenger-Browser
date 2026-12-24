@@ -2140,7 +2140,6 @@ private struct AvDownloadsSheet: View {
             if [.downloading,.merging,.converting].contains(item.status) {
                 ProgressView(value: item.progress).tint(item.status == .converting ? .green : .blue)
                 HStack {
-                HStack {
                     Text(avFmtSizeLine(item)).font(.caption2.monospacedDigit()).foregroundColor(.secondary).lineLimit(1)
                     Spacer()
                     if item.status == .downloading {
