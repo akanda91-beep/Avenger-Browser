@@ -4595,7 +4595,8 @@ struct ContentView: View {
                 VStack { HStack(spacing: 8) { ProgressView().tint(.white); Text("Capturing full webpage...").font(.caption.bold()).foregroundColor(.white) }.padding(.horizontal, 16).padding(.vertical, 10).avCapsule(true).padding(.top, 14); Spacer() }
             } else if let toast = vm.toastMsg, !vm.activeTab.isInWebFullscreen, !showTabs {
                 VStack { HStack(spacing: 6) { Image(systemName: "checkmark.shield.fill").font(.caption.bold()).foregroundColor(.green); Text(toast).font(.caption.bold()).foregroundColor(.white) }.padding(.horizontal, 14).padding(.vertical, 7).avCapsule(true).padding(.top, 10); Spacer() }.transition(.move(edge: .top).combined(with: .opacity)).allowsHitTesting(false)
-            }            if !vm.activeTab.isInWebFullscreen {
+            }            
+            if !vm.activeTab.isInWebFullscreen {
                 VStack(spacing: 8) {
                     Spacer()
                     if !showTabs && focused && suggestions.hasAnyContent {
@@ -5135,30 +5136,61 @@ struct ContentView: View {
             isTransitioning = false
         }
     }
-
     private func zoomInNewTab() {
-        guard !isTransitioning else { return }
-        isTransitioning = true
-        avHaptic(.light)
         let nt = vm.newTab()
         let start = CGRect(
-            x: rootSize.width / 2 - 58,
-            y: max(120, rootSize.height - 190),
+            x: fullScreenSize.width / 2 - 58,
+            y: max(120, safeSize.height - 190),
             width: 116,
             height: 150
         )
-        morphTab = nt
-        morphSnapshot = nil
-        morphIsSingle = (vm.currentTabs.count == 1)
-        morphRect = start
-        morphCorner = 24
-        morphing = true
-        withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
-            switcherVisible = false
-            morphRect = CGRect(origin: .zero, size: rootSize)
-            morphCorner = 0
+        zoomInFreshTab(nt, from: start)
+    }
+
+    private func duplicateAndOpenTab(_ source: AvTab) {
+        let start = tabFrames[source.id] ?? fallbackCardRect(for: source)
+        let copy = vm.duplicate(source)
+        zoomInFreshTab(copy, from: start)
+    }
+
+    private func reopenClosedTab(_ info: AvClosedTabSnapshot) {
+        vm.recentlyClosed.removeAll { $0.id == info.id }
+        let restored = vm.newTab(info.isPrivate)
+        if !info.isStartPage && !info.url.isEmpty {
+            restored.loadInput(info.url)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+        let start = CGRect(
+            x: fullScreenSize.width / 2 - 58,
+            y: max(120, safeSize.height - 190),
+            width: 116,
+            height: 150
+        )
+        zoomInFreshTab(restored, from: start)
+    }
+
+    private func zoomInFreshTab(_ tab: AvTab, from startRect: CGRect) {
+        guard !isTransitioning else { return }
+        isTransitioning = true
+        avHaptic(.light)
+        if tab.isStartPage {
+            tab.snapshot = avRenderStartPageSnapshot(
+                vm: vm,
+                dlCount: dl.items.count,
+                fullSize: fullScreenSize,
+                topInset: topInset
+            )
+        }
+        morphTab = tab
+        morphSnapshot = tab.snapshot
+        morphTargetRect = startRect
+        morphTargetCorner = 24
+        morphProgress = 1
+        morphing = true
+        withAnimation(.spring(response: 0.37, dampingFraction: 0.89)) {
+            switcherVisible = false
+            morphProgress = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
             showTabs = false
             morphing = false
             morphTab = nil
@@ -5166,20 +5198,23 @@ struct ContentView: View {
         }
     }
 
-    private func fallbackCardRect(for tab: AvTab, in size: CGSize) -> CGRect {
+    private func fallbackCardRect(for tab: AvTab) -> CGRect {
         let list = vm.currentTabs
         if list.count <= 1 {
-            let w = max(120, size.width - 104)
-            return CGRect(x: 52, y: 100, width: w, height: min(420, size.height - 230))
+            let sz = avSingleCardSize(safeSize: safeSize, fullSize: fullScreenSize)
+            let x = (safeSize.width - sz.width) / 2
+            let y = 64 + max(10, (safeSize.height - 140 - sz.height - 32) / 2)
+            return CGRect(x: x, y: y, width: sz.width, height: sz.height)
         }
         let idx = list.firstIndex(where: { $0.id == tab.id }) ?? 0
         let col = CGFloat(idx % 2)
         let row = CGFloat(idx / 2)
         let pad: CGFloat = 18
         let gap: CGFloat = 16
-        let w = max(80, (size.width - pad * 2 - gap) / 2)
-        let h: CGFloat = 225
-        let y = min(max(92, 92 + row * (h + 18)), max(92, size.height - h - 100))
+        let w = max(120, (safeSize.width - pad * 2 - gap) / 2)
+        let h: CGFloat = 248
+        let y = min(max(82, 82 + row * (h + 50)), max(82, safeSize.height - h - 110))
         return CGRect(x: pad + col * (w + gap), y: y, width: w, height: h)
     }
 }
+    
