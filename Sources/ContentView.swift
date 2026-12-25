@@ -1751,28 +1751,73 @@ private struct AvAddressField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     var onCommit: () -> Void
+    var onTyping: ((String) -> Void)? = nil
+
     func makeUIView(context: Context) -> UITextField {
-        let tf = UITextField(); tf.delegate = context.coordinator; tf.textColor = .white; tf.tintColor = .systemBlue
-        tf.font = .systemFont(ofSize: 16); tf.keyboardType = .webSearch; tf.returnKeyType = .go
-        tf.autocapitalizationType = .none; tf.autocorrectionType = .no; tf.clearButtonMode = .whileEditing
-        tf.attributedPlaceholder = NSAttributedString(string: "Search or enter website name", attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.6)])
+        let tf = UITextField()
+        tf.delegate = context.coordinator
+        tf.textColor = .white
+        tf.tintColor = .systemBlue
+        tf.font = .systemFont(ofSize: 16)
+        tf.keyboardType = .webSearch
+        tf.returnKeyType = .go
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.clearButtonMode = .whileEditing
+        tf.attributedPlaceholder = NSAttributedString(
+            string: "Search or enter website name",
+            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.6)]
+        )
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tf.addTarget(context.coordinator, action: #selector(Coordinator.chg(_:)), for: .editingChanged)
         return tf
     }
+
     func updateUIView(_ tf: UITextField, context: Context) {
         if tf.text != text { tf.text = text }
-        if isFocused && !tf.isFirstResponder { DispatchQueue.main.async { tf.becomeFirstResponder() } }
-        else if !isFocused && tf.isFirstResponder { DispatchQueue.main.async { tf.resignFirstResponder() } }
+        if isFocused && !tf.isFirstResponder {
+            DispatchQueue.main.async { tf.becomeFirstResponder() }
+        } else if !isFocused && tf.isFirstResponder {
+            DispatchQueue.main.async { tf.resignFirstResponder() }
+        }
     }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
     final class Coordinator: NSObject, UITextFieldDelegate {
         var p: AvAddressField
         init(_ p: AvAddressField) { self.p = p }
-        @objc func chg(_ tf: UITextField) { p.text = tf.text ?? "" }
-        func textFieldDidBeginEditing(_ tf: UITextField) { DispatchQueue.main.async { if !self.p.isFocused { self.p.isFocused = true }; tf.selectAll(nil) } }
-        func textFieldDidEndEditing(_ tf: UITextField) { DispatchQueue.main.async { if self.p.isFocused { self.p.isFocused = false } } }
-        func textFieldShouldReturn(_ tf: UITextField) -> Bool { p.onCommit(); tf.resignFirstResponder(); return true }
+
+        @objc func chg(_ tf: UITextField) {
+            let val = tf.text ?? ""
+            p.text = val
+            p.onTyping?(val)
+        }
+
+        func textFieldShouldClear(_ tf: UITextField) -> Bool {
+            p.text = ""
+            p.onTyping?("")
+            return true
+        }
+
+        func textFieldDidBeginEditing(_ tf: UITextField) {
+            DispatchQueue.main.async {
+                if !self.p.isFocused { self.p.isFocused = true }
+                tf.selectAll(nil)
+            }
+        }
+
+        func textFieldDidEndEditing(_ tf: UITextField) {
+            DispatchQueue.main.async {
+                if self.p.isFocused { self.p.isFocused = false }
+            }
+        }
+
+        func textFieldShouldReturn(_ tf: UITextField) -> Bool {
+            p.onCommit()
+            tf.resignFirstResponder()
+            return true
+        }
     }
 }
 
@@ -2947,6 +2992,401 @@ private struct AvTabSwitcher: View {
     }
 }
 
+// MARK: - Address Bar Suggestions
+
+enum AvSuggestionKind: Equatable {
+    case historySearch
+    case historyURL
+    case favorite
+    case popularSite
+    case webCompletion
+    case directURL
+}
+
+struct AvAddressSuggestion: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let fillText: String
+    let target: String
+    let kind: AvSuggestionKind
+
+    var icon: String {
+        switch kind {
+        case .historySearch: return "clock.arrow.circlepath"
+        case .historyURL: return "clock"
+        case .favorite: return "star.fill"
+        case .popularSite: return "globe"
+        case .webCompletion: return "magnifyingglass"
+        case .directURL: return "arrow.up.right.circle.fill"
+        }
+    }
+
+    var iconColor: Color {
+        switch kind {
+        case .historySearch, .historyURL: return .cyan
+        case .favorite: return .yellow
+        case .popularSite: return .blue
+        case .webCompletion: return .white.opacity(0.75)
+        case .directURL: return .green
+        }
+    }
+
+    var badge: String? {
+        switch kind {
+        case .historySearch, .historyURL: return "History"
+        case .favorite: return "Favorite"
+        case .popularSite: return "Site"
+        case .directURL: return "Open"
+        case .webCompletion: return nil
+        }
+    }
+}
+
+@MainActor
+final class AvSuggestionEngine: ObservableObject {
+    @Published var items: [AvAddressSuggestion] = []
+    private var fetchTask: Task<Void, Never>?
+
+    // Add or remove quick-match websites here anytime
+    private static let popularSites: [(name: String, domain: String)] = [
+        ("Google", "google.com"),
+        ("Google Gemini", "gemini.google.com"),
+        ("Gmail", "mail.google.com"),
+        ("GitHub", "github.com"),
+        ("GeeksforGeeks", "geeksforgeeks.org"),
+        ("YouTube", "youtube.com"),
+        ("Wikipedia", "wikipedia.org"),
+        ("ChatGPT", "chatgpt.com"),
+        ("Instagram", "instagram.com"),
+        ("Reddit", "reddit.com"),
+        ("Stack Overflow", "stackoverflow.com"),
+        ("LinkedIn", "linkedin.com"),
+        ("Netflix", "netflix.com"),
+        ("Amazon", "amazon.com"),
+        ("Apple", "apple.com"),
+        ("Bing", "bing.com"),
+        ("DuckDuckGo", "duckduckgo.com"),
+        ("Speedtest", "speedtest.net"),
+        ("Fast.com", "fast.com"),
+        ("123Apps", "123apps.com"),
+        ("TinyWow", "tinywow.com"),
+        ("X (Twitter)", "x.com")
+    ]
+
+    func clear() {
+        fetchTask?.cancel()
+        fetchTask = nil
+        items = []
+    }
+
+    func update(query raw: String, history: [AvHistoryEntry], favorites: [AvFavorite]) {
+        fetchTask?.cancel()
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            items = []
+            return
+        }
+
+        let local = buildLocal(query: query, history: history, favorites: favorites)
+        items = local.items
+
+        let ql = query.lowercased()
+        let baseItems = local.items
+        var seenKeys = local.seen
+        let histCount = local.historyCount
+
+        // Debounced live search word completions (skipped when offline or cancelled)
+        fetchTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+
+            let words = await Self.fetchWebCompletions(for: query)
+            guard !Task.isCancelled else { return }
+
+            var combined = baseItems
+            let maxWeb = (histCount == 0) ? 5 : 3
+            var webAdded = 0
+
+            for word in words {
+                if webAdded >= maxWeb { break }
+                let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = "q:\(clean.lowercased())"
+                guard !clean.isEmpty, seenKeys.insert(key).inserted else { continue }
+                combined.append(
+                    AvAddressSuggestion(
+                        id: "web_\(clean.lowercased())",
+                        title: clean,
+                        subtitle: "Search Google",
+                        fillText: clean,
+                        target: clean,
+                        kind: .webCompletion
+                    )
+                )
+                webAdded += 1
+            }
+
+            // Fallback when offline and no local matches exist
+            if combined.isEmpty {
+                combined.append(
+                    AvAddressSuggestion(
+                        id: "fallback_\(ql)",
+                        title: query,
+                        subtitle: "Search the web",
+                        fillText: query,
+                        target: query,
+                        kind: .webCompletion
+                    )
+                )
+            }
+
+            self.items = combined
+        }
+    }
+
+    private func buildLocal(
+        query: String,
+        history: [AvHistoryEntry],
+        favorites: [AvFavorite]
+    ) -> (items: [AvAddressSuggestion], historyCount: Int, seen: Set<String>) {
+        let ql = query.lowercased()
+        var out: [AvAddressSuggestion] = []
+        var seen = Set<String>()
+
+        func add(_ item: AvAddressSuggestion, key: String) -> Bool {
+            let k = key.lowercased()
+            guard !k.isEmpty, seen.insert(k).inserted else { return false }
+            out.append(item)
+            return true
+        }
+
+        // 1. Search History (exact starting match first, then starting word match)
+        var histExact: [(AvAddressSuggestion, String)] = []
+        var histWord: [(AvAddressSuggestion, String)] = []
+        for entry in history {
+            if let sq = Self.extractSearchQuery(from: entry.url) {
+                let sql = sq.lowercased()
+                let item = AvAddressSuggestion(
+                    id: "hs_\(sql)",
+                    title: sq,
+                    subtitle: "Search history",
+                    fillText: sq,
+                    target: sq,
+                    kind: .historySearch
+                )
+                if sql.hasPrefix(ql) {
+                    histExact.append((item, "q:\(sql)"))
+                } else if Self.anyWordStarts(sql, with: ql) {
+                    histWord.append((item, "q:\(sql)"))
+                }
+            } else {
+                let host = Self.cleanHost(from: entry.url)
+                let hl = host.lowercased()
+                let tl = entry.title.lowercased()
+                let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : entry.title
+                let item = AvAddressSuggestion(
+                    id: "hu_\(hl)",
+                    title: title,
+                    subtitle: host,
+                    fillText: host,
+                    target: entry.url,
+                    kind: .historyURL
+                )
+                if hl.hasPrefix(ql) || tl.hasPrefix(ql) {
+                    histExact.append((item, "h:\(hl)"))
+                } else if Self.anyWordStarts(tl, with: ql) {
+                    histWord.append((item, "h:\(hl)"))
+                }
+            }
+        }
+        var histAdded = 0
+        for (item, key) in (histExact + histWord) {
+            if histAdded >= 4 { break }
+            if add(item, key: key) { histAdded += 1 }
+        }
+
+        // 2. Direct URL when user types something like "gemini.com"
+        if !query.contains(" ") && query.contains(".") && !query.hasSuffix(".") {
+            let full = (ql.hasPrefix("http://") || ql.hasPrefix("https://")) ? query : "https://\(query)"
+            let host = Self.cleanHost(from: full)
+            _ = add(
+                AvAddressSuggestion(
+                    id: "dir_\(host.lowercased())",
+                    title: "Open \(host)",
+                    subtitle: full,
+                    fillText: host,
+                    target: full,
+                    kind: .directURL
+                ),
+                key: "h:\(host)"
+            )
+        }
+
+        // 3. Matching Favorites & Popular Websites
+        var linkAdded = 0
+        for fav in favorites where linkAdded < 3 {
+            let host = Self.cleanHost(from: fav.url)
+            let hl = host.lowercased()
+            let tl = fav.title.lowercased()
+            if hl.hasPrefix(ql) || tl.hasPrefix(ql) || Self.anyWordStarts(tl, with: ql) {
+                let item = AvAddressSuggestion(
+                    id: "fav_\(hl)",
+                    title: fav.title,
+                    subtitle: host,
+                    fillText: host,
+                    target: fav.url,
+                    kind: .favorite
+                )
+                if add(item, key: "h:\(hl)") { linkAdded += 1 }
+            }
+        }
+        for site in Self.popularSites where linkAdded < 3 {
+            let dl = site.domain.lowercased()
+            let nl = site.name.lowercased()
+            if dl.hasPrefix(ql) || nl.hasPrefix(ql) || Self.anyWordStarts(nl, with: ql) {
+                let item = AvAddressSuggestion(
+                    id: "pop_\(dl)",
+                    title: site.domain,
+                    subtitle: site.name,
+                    fillText: site.domain,
+                    target: "https://\(site.domain)",
+                    kind: .popularSite
+                )
+                if add(item, key: "h:\(dl)") { linkAdded += 1 }
+            }
+        }
+
+        return (out, histAdded, seen)
+    }
+
+    private static func anyWordStarts(_ text: String, with prefix: String) -> Bool {
+        text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { $0.hasPrefix(prefix) }
+    }
+
+    private static func cleanHost(from urlString: String) -> String {
+        guard let host = URL(string: urlString)?.host else {
+            return urlString
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+                .replacingOccurrences(of: "www.", with: "")
+        }
+        return host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    private static func extractSearchQuery(from urlString: String) -> String? {
+        guard let comps = URLComponents(string: urlString),
+              let host = comps.host?.lowercased() else { return nil }
+        let isSearch = host.contains("google.") || host.contains("bing.") || host.contains("duckduckgo.") || host.contains("yahoo.")
+        guard isSearch else { return nil }
+        let key = host.contains("yahoo.") ? "p" : "q"
+        guard let raw = comps.queryItems?.first(where: { $0.name == key })?.value else { return nil }
+        let cleaned = raw.replacingOccurrences(of: "+", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func fetchWebCompletions(for query: String) async -> [String] {
+        var comps = URLComponents(string: "https://suggestqueries.google.com/complete/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "client", value: "firefox"),
+            URLQueryItem(name: "q", value: query)
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  let list = arr[1] as? [String] else { return [] }
+            return list
+        } catch {
+            return []
+        }
+    }
+}
+
+private struct AvSuggestionsTray: View {
+    let items: [AvAddressSuggestion]
+    var onSelect: (AvAddressSuggestion) -> Void
+    var onFill: (AvAddressSuggestion) -> Void
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    HStack(spacing: 12) {
+                        Button { onSelect(item) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(item.iconColor)
+                                    .frame(width: 28, height: 28)
+                                    .background(Circle().fill(item.iconColor.opacity(0.16)))
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 6) {
+                                        Text(item.title)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                        if let badge = item.badge {
+                                            Text(badge)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundColor(item.iconColor)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(item.iconColor.opacity(0.18)))
+                                        }
+                                    }
+                                    Text(item.subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.white.opacity(0.62))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        // Arrow button fills text into the address bar so you can keep typing
+                        Button { onFill(item) } label: {
+                            Image(systemName: "arrow.up.left")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.65))
+                                .frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+
+                    if idx < items.count - 1 {
+                        Divider()
+                            .background(.white.opacity(0.12))
+                            .padding(.leading, 52)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(maxHeight: 248)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color.black.opacity(0.64))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(.white.opacity(0.22), lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+    }
+}
 
 // MARK: - Main ContentView
 
@@ -2954,6 +3394,7 @@ struct ContentView: View {
     @StateObject private var vm: AvBrowserStore
     @StateObject private var dl: AvDownloadManager
     @StateObject private var kb = AvKeyboardObserver()
+    @StateObject private var suggestions = AvSuggestionEngine()
 
     @State private var addr = ""
     @State private var focused = false
@@ -3007,8 +3448,20 @@ struct ContentView: View {
                 VStack { HStack(spacing: 6) { Image(systemName: "checkmark.shield.fill").font(.caption.bold()).foregroundColor(.green); Text(toast).font(.caption.bold()).foregroundColor(.white) }.padding(.horizontal, 14).padding(.vertical, 7).avCapsule(true).padding(.top, 10); Spacer() }.transition(.move(edge: .top).combined(with: .opacity)).allowsHitTesting(false)
             }
             if !showTabs && !vm.activeTab.isInWebFullscreen {
-                VStack {
+                VStack(spacing: 8) {
                     Spacer()
+                    if focused && !suggestions.items.isEmpty {
+                        AvSuggestionsTray(
+                            items: suggestions.items,
+                            onSelect: { item in pickSuggestion(item) },
+                            onFill: { item in
+                                addr = item.fillText
+                                suggestions.update(query: item.fillText, history: vm.history, favorites: vm.favorites)
+                            }
+                        )
+                        .padding(.horizontal, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; addr = vm.activeTab.urlString; withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { focused = true } } label: {
                             Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).lineLimit(1).padding(.horizontal, 18).frame(height: 36).avCapsule(true)
@@ -3019,6 +3472,7 @@ struct ContentView: View {
                 }
                 .animation(.spring(response: 0.3, dampingFraction: 0.85), value: compactPill)
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: focused)
+                .animation(.spring(response: 0.24, dampingFraction: 0.88), value: suggestions.items)
             }
             if showTabs {
                 AvTabSwitcher(
@@ -3062,6 +3516,7 @@ struct ContentView: View {
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
         .preferredColorScheme(.dark)
+        .onChange(of: focused) { isOn in if !isOn { suggestions.clear() } }
         .sheet(isPresented: $showSettings) { AvSettingsSheet(vm: vm) }
         .sheet(isPresented: $showAddFav) { AvAddFavSheet(title: vm.activeTab.isStartPage ? "" : vm.activeTab.title, url: vm.activeTab.isStartPage ? "" : vm.activeTab.urlString) { vm.addFav($0, $1) } }
         .sheet(isPresented: $showShare) { if let u = URL(string: vm.activeTab.urlString) { AvShareSheet(items: [u]) } }
@@ -3112,7 +3567,14 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 if focused {
                     Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundColor(.white.opacity(0.75))
-                    AvAddressField(text: $addr, isFocused: $focused, onCommit: submit).frame(height: 36)
+                    AvAddressField(
+                        text: $addr,
+                        isFocused: $focused,
+                        onCommit: submit,
+                        onTyping: { q in
+                            suggestions.update(query: q, history: vm.history, favorites: vm.favorites)
+                        }
+                    ).frame(height: 36)
                 } else if vm.activeTab.isStartPage {
                     Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundColor(.white.opacity(0.85))
                     Text("Search or enter website name").font(.system(size: 16)).foregroundColor(.white.opacity(0.65)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
@@ -3126,7 +3588,7 @@ struct ContentView: View {
             }.padding(.horizontal, 14).frame(height: 48).avCapsule(!vm.activeTab.isStartPage || focused)
             .contentShape(Capsule()).onTapGesture { if !focused { addr = vm.activeTab.isStartPage ? "" : vm.activeTab.urlString; focused = true } }
             if focused {
-                Button { focused = false } label: { Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.white).frame(width: 48, height: 48).avCircle(true) }
+                Button { suggestions.clear(); focused = false } label: { Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.white).frame(width: 48, height: 48).avCircle(true) }
             } else {
                 Button { openTabSwitcher() } label: {
                     ZStack {
@@ -3190,8 +3652,26 @@ struct ContentView: View {
             if let r = res { shotResult = r } else { vm.showToast("Screenshot failed") }
         }
     }
-    private func openURL(_ u: String) { focused = false; vm.activeTab.loadInput(u) }
-    private func submit() { let q = addr.trimmingCharacters(in: .whitespacesAndNewlines); focused = false; if !q.isEmpty { vm.activeTab.loadInput(q) } }
+    private func openURL(_ u: String) {
+        suggestions.clear()
+        focused = false
+        vm.activeTab.loadInput(u)
+    }
+
+    private func submit() {
+        let q = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        suggestions.clear()
+        focused = false
+        if !q.isEmpty { vm.activeTab.loadInput(q) }
+    }
+
+    private func pickSuggestion(_ item: AvAddressSuggestion) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        suggestions.clear()
+        focused = false
+        addr = item.fillText
+        vm.activeTab.loadInput(item.target)
+    }
 
     private func openTabSwitcher() {
         guard !isTransitioning else { return }
