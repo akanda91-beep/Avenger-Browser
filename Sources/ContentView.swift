@@ -3869,7 +3869,7 @@ private struct AvSuggestionsTray: View {
         }
     }
 }
-}
+
 
 // MARK: - Main ContentView
 
@@ -3958,7 +3958,7 @@ struct ContentView: View {
                         .padding(.horizontal, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    }
+                    
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; addr = vm.activeTab.urlString; withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { focused = true } } label: {
                             Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).lineLimit(1).padding(.horizontal, 18).frame(height: 36).avCapsule(true)
