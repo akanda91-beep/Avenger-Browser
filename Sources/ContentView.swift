@@ -1666,6 +1666,7 @@ final class AvBrowserStore: ObservableObject {
     @Published var blockedAds = 0
     @Published var blockedPopups = 0
     @Published var toastMsg: String?
+    @Published var recentlyClosed: [AvClosedTabSnapshot] = []
 
     let dl: AvDownloadManager
     private var activeObs: AnyCancellable?
@@ -1712,11 +1713,51 @@ final class AvBrowserStore: ObservableObject {
         wire(t); if p { privateTabs.append(t); activePrivateID = t.id } else { normalTabs.append(t); activeNormalID = t.id }; bind(); return t
     }
     func close(_ t: AvTab) {
-        if t.isPrivate { privateTabs.removeAll { $0.id == t.id }; if privateTabs.isEmpty { _ = newTab(true) } else if activePrivateID == t.id { activePrivateID = privateTabs.last!.id } }
-        else { normalTabs.removeAll { $0.id == t.id }; if normalTabs.isEmpty { _ = newTab(false) } else if activeNormalID == t.id { activeNormalID = normalTabs.last!.id } }
+        if !t.isStartPage && !t.urlString.isEmpty {
+            let entry = AvClosedTabSnapshot(
+                title: t.title.isEmpty ? t.displayHost : t.title,
+                url: t.urlString,
+                isPrivate: t.isPrivate,
+                isStartPage: false
+            )
+            recentlyClosed.removeAll { $0.url == entry.url && $0.isPrivate == entry.isPrivate }
+            recentlyClosed.insert(entry, at: 0)
+            if recentlyClosed.count > 10 { recentlyClosed = Array(recentlyClosed.prefix(10)) }
+        }
+        if t.isPrivate {
+            privateTabs.removeAll { $0.id == t.id }
+            if privateTabs.isEmpty { _ = newTab(true) }
+            else if activePrivateID == t.id { activePrivateID = privateTabs.last!.id }
+        } else {
+            normalTabs.removeAll { $0.id == t.id }
+            if normalTabs.isEmpty { _ = newTab(false) }
+            else if activeNormalID == t.id { activeNormalID = normalTabs.last!.id }
+        }
         bind()
     }
-    func closeAll() { if isPrivate { privateTabs.removeAll(); _ = newTab(true) } else { normalTabs.removeAll(); _ = newTab(false) } }
+    func closeAll() {
+        if isPrivate { privateTabs.removeAll(); _ = newTab(true) }
+        else { normalTabs.removeAll(); _ = newTab(false) }
+    }
+    func closeOthers(keeping t: AvTab) {
+        if t.isPrivate {
+            privateTabs.removeAll { $0.id != t.id }
+            activePrivateID = t.id
+        } else {
+            normalTabs.removeAll { $0.id != t.id }
+            activeNormalID = t.id
+        }
+        bind()
+    }
+    @discardableResult
+    func duplicate(_ t: AvTab) -> AvTab {
+        let copy = newTab(t.isPrivate)
+        if !t.isStartPage && !t.urlString.isEmpty {
+            copy.loadInput(t.urlString)
+        }
+        copy.snapshot = t.snapshot
+        return copy
+    }
     func addFav(_ title: String, _ url: String) {
         let pal = ["#00A884","#E91E63","#FF6B00","#1E88E5","#F9A825","#8E24AA","#455A64","#D81B60"]
         var u = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2282,20 +2323,632 @@ private struct AvAddFavSheet: View {
 
 // MARK: - Start Page & Tab Switcher
 
-private struct AvWallpaper: View {
-    var priv: Bool
-    var body: some View {
-        GeometryReader { g in
-            ZStack {
-                LinearGradient(colors: priv ? [Color(avHex: "#1C1F2B"), Color(avHex: "#12141C")] : [Color(avHex: "#D6A3AD"), Color(avHex: "#452336"), Color(avHex: "#4B5D6B")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Path { p in
-                    p.move(to: .init(x: g.size.width * 0.72, y: 0)); p.addLine(to: .init(x: g.size.width, y: 0))
-                    p.addLine(to: .init(x: g.size.width, y: g.size.height)); p.addLine(to: .init(x: g.size.width * 0.18, y: g.size.height)); p.closeSubpath()
-                }.fill(LinearGradient(colors: priv ? [Color(avHex: "#2C3245").opacity(0.6), Color(avHex: "#181C26").opacity(0.9)] : [Color(avHex: "#3B1F30").opacity(0.85), Color(avHex: "#5A6C7A").opacity(0.75)], startPoint: .top, endPoint: .bottom))
-            }
-        }.ignoresSafeArea()
+private func avHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+    UIImpactFeedbackGenerator(style: style).impactOccurred()
+}
+
+private struct AvTabFramesKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
+
+struct AvClosedTabSnapshot: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let url: String
+    let isPrivate: Bool
+    var isStartPage: Bool = false
+}
+
+private func avSingleCardSize(safeSize: CGSize, fullSize: CGSize) -> CGSize {
+    let ratio = max(0.35, fullSize.width / max(1, fullSize.height))
+    let headerH: CGFloat = 64
+    let footerH: CGFloat = 76
+    let labelAndGaps: CGFloat = 76
+    let maxH = max(240, safeSize.height - headerH - footerH - labelAndGaps)
+    let maxW = max(160, safeSize.width - 96)
+    let wFromH = maxH * ratio
+    if wFromH <= maxW {
+        return CGSize(width: wFromH, height: maxH)
+    }
+    return CGSize(width: maxW, height: maxW / ratio)
+}
+
+@MainActor
+private func avRenderStartPageSnapshot(
+    vm: AvBrowserStore,
+    dlCount: Int,
+    fullSize: CGSize,
+    topInset: CGFloat
+) -> UIImage? {
+    let view = AvStartPageSnapshotView(
+        fullSize: fullSize,
+        topInset: topInset,
+        isPrivate: vm.isPrivate,
+        showWhatsNew: vm.showWhatsNew,
+        showAllFavs: vm.showAllFavs,
+        favorites: vm.favorites,
+        section: vm.startSection,
+        readingCount: vm.readingList.count,
+        historyCount: vm.history.count,
+        downloadsCount: dlCount
+    )
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = UIScreen.main.scale
+    return renderer.uiImage
+}
+
+private struct AvTabPreviewSurface: View {
+    let isStartPage: Bool
+    let isPrivate: Bool
+    let displayHost: String
+    let snapshot: UIImage?
+    let fullSize: CGSize
+    let topInset: CGFloat
+    let vm: AvBrowserStore
+    let dlCount: Int
+
+    var body: some View {
+        Group {
+            if let s = snapshot {
+                Image(uiImage: s)
+                    .resizable()
+                    .scaledToFill()
+            } else if isStartPage {
+                AvStartPageSnapshotView(
+                    fullSize: fullSize,
+                    topInset: topInset,
+                    isPrivate: isPrivate,
+                    showWhatsNew: vm.showWhatsNew,
+                    showAllFavs: vm.showAllFavs,
+                    favorites: vm.favorites,
+                    section: vm.startSection,
+                    readingCount: vm.readingList.count,
+                    historyCount: vm.history.count,
+                    downloadsCount: dlCount
+                )
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(avHex: "#202733"), Color(avHex: "#151922")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    VStack(spacing: 8) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundColor(.white.opacity(0.65))
+                        if !displayHost.isEmpty {
+                            Text(displayHost)
+                                .font(.caption.bold())
+                                .foregroundColor(.white.opacity(0.84))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(.white.opacity(0.14)))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding()
+                }
+            }
+        }
+    }
+}
+
+private struct AvMorphContainer<Content: View>: View, Animatable {
+    var progress: CGFloat
+    let fromRect: CGRect
+    let toRect: CGRect
+    let toCorner: CGFloat
+    let fullSize: CGSize
+    let content: () -> Content
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let t = max(0, min(1, progress))
+        let visW = fromRect.width + (toRect.width - fromRect.width) * t
+        let visH = fromRect.height + (toRect.height - fromRect.height) * t
+        let cx = fromRect.midX + (toRect.midX - fromRect.midX) * t
+        let cy = fromRect.midY + (toRect.midY - fromRect.midY) * t
+        let corner = toCorner * t
+        let scale = max(0.01, visW / max(1, fullSize.width))
+        let unscaledH = min(fullSize.height, visH / scale)
+
+        content()
+            .frame(width: fullSize.width, height: fullSize.height, alignment: .top)
+            .frame(width: fullSize.width, height: unscaledH, alignment: .top)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: corner / scale, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: corner / scale, style: .continuous)
+                    .strokeBorder(.white.opacity(0.24 * Double(t)), lineWidth: 0.7 / scale)
+            )
+            .scaleEffect(scale)
+            .shadow(color: .black.opacity(0.38 * Double(t)), radius: 22 * t, y: 10 * t)
+            .position(x: cx, y: cy)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct AvTabMorphCard: View {
+    let tab: AvTab
+    let snapshot: UIImage?
+    let vm: AvBrowserStore
+    let dlCount: Int
+    let progress: CGFloat
+    let fromRect: CGRect
+    let toRect: CGRect
+    let toCorner: CGFloat
+    let fullSize: CGSize
+    let topInset: CGFloat
+
+    var body: some View {
+        AvMorphContainer(
+            progress: progress,
+            fromRect: fromRect,
+            toRect: toRect,
+            toCorner: toCorner,
+            fullSize: fullSize
+        ) {
+            ZStack(alignment: .top) {
+                if tab.isStartPage {
+                    AvStartPageSnapshotView(
+                        fullSize: fullSize,
+                        topInset: topInset,
+                        isPrivate: tab.isPrivate,
+                        showWhatsNew: vm.showWhatsNew,
+                        showAllFavs: vm.showAllFavs,
+                        favorites: vm.favorites,
+                        section: vm.startSection,
+                        readingCount: vm.readingList.count,
+                        historyCount: vm.history.count,
+                        downloadsCount: dlCount
+                    )
+                    if let s = snapshot {
+                        Image(uiImage: s)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: fullSize.width, height: fullSize.height, alignment: .top)
+                            .clipped()
+                    }
+                } else if let s = snapshot {
+                    Color(avHex: "#151922")
+                    Image(uiImage: s)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: fullSize.width, height: max(1, fullSize.height - topInset), alignment: .top)
+                        .clipped()
+                        .padding(.top, topInset)
+                } else {
+                    AvTabPreviewSurface(
+                        isStartPage: false,
+                        isPrivate: tab.isPrivate,
+                        displayHost: tab.displayHost,
+                        snapshot: nil,
+                        fullSize: fullSize,
+                        topInset: topInset,
+                        vm: vm,
+                        dlCount: dlCount
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct AvTabSwitcher: View {
+    @ObservedObject var vm: AvBrowserStore
+    let dlCount: Int
+    let safeSize: CGSize
+    let fullSize: CGSize
+    let topInset: CGFloat
+    var switcherVisible: Bool
+    var hiddenCardID: UUID?
+    var onSelectTab: (AvTab) -> Void
+    var onNewTab: () -> Void
+    var onDuplicateTab: (AvTab) -> Void
+    var onReopenClosed: (AvClosedTabSnapshot) -> Void
+    var onDone: () -> Void
+    var onDownloads: () -> Void
+    var onSettings: () -> Void
+
+    @Namespace private var segNS
+    @State private var searching = false
+    @State private var q = ""
+    @State private var dragOffsets: [UUID: CGFloat] = [:]
+    @State private var undoInfo: AvClosedTabSnapshot?
+    @State private var undoWork: DispatchWorkItem?
+
+    private var tabs: [AvTab] {
+        q.isEmpty
+            ? vm.currentTabs
+            : vm.currentTabs.filter {
+                $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q)
+            }
+    }
+
+    private var normalLabel: String {
+        if vm.normalTabs.count == 1 && vm.normalTabs[0].isStartPage {
+            return "Start Page"
+        }
+        return vm.normalTabs.count == 1 ? "1 Tab" : "\(vm.normalTabs.count) Tabs"
+    }
+
+    var body: some View {
+        ZStack {
+            // Safari-style blurred live wallpaper backdrop
+            ZStack {
+                AvWallpaper(priv: vm.isPrivate)
+                    .drawingGroup()
+                    .blur(radius: 30, opaque: true)
+                Color.black.opacity(vm.isPrivate ? 0.36 : 0.24)
+            }
+            .ignoresSafeArea()
+            .opacity(switcherVisible ? 1 : 0)
+
+            VStack(spacing: 0) {
+                // Clean Safari header (empty center)
+                HStack(spacing: 12) {
+                    if searching {
+                        HStack {
+                            Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.75))
+                            TextField("Search Tabs", text: $q).foregroundColor(.white)
+                            Button {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    q = ""
+                                    searching = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.7))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 46)
+                        .avCapsule()
+                    } else {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { searching = true }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 46, height: 46)
+                                .avCircle()
+                        }
+                        Spacer()
+                    }
+
+                    Menu {
+                        Button { onNewTab() } label: { Label("New Tab", systemImage: "plus") }
+                        Button { onDownloads() } label: { Label("Downloads", systemImage: "arrow.down.circle") }
+                        Button { onSettings() } label: { Label("Settings", systemImage: "gearshape") }
+                        Divider()
+                        Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker", systemImage: "shield.lefthalf.filled") }
+                        Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker", systemImage: "hand.raised.fill") }
+                        Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode", systemImage: "iphone") }
+                        Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
+                        Divider()
+                        Button(role: .destructive) {
+                            avHaptic(.medium)
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { vm.closeAll() }
+                        } label: { Label("Close All Tabs", systemImage: "xmark.square") }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 46, height: 46)
+                            .avCircle()
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                .opacity(switcherVisible ? 1 : 0)
+                .offset(y: switcherVisible ? 0 : -12)
+
+                // Tab Area
+                if tabs.count == 1, let singleTab = tabs.first {
+                    let cardSz = avSingleCardSize(safeSize: safeSize, fullSize: fullSize)
+                    Spacer(minLength: 10)
+                    tabCard(singleTab, singleSize: cardSz)
+                        .frame(width: cardSz.width)
+                    Spacer(minLength: 12)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            LazyVGrid(
+                                columns: [
+                                    GridItem(.flexible(), spacing: 16),
+                                    GridItem(.flexible(), spacing: 16)
+                                ],
+                                spacing: 22
+                            ) {
+                                ForEach(tabs) { tabCard($0, singleSize: nil) }
+                            }
+                            .padding(.top, 18)
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 24)
+                            .id(vm.isPrivate)
+                            .transition(
+                                .asymmetric(
+                                    insertion: .move(edge: vm.isPrivate ? .trailing : .leading).combined(with: .opacity),
+                                    removal: .move(edge: vm.isPrivate ? .leading : .trailing).combined(with: .opacity)
+                                )
+                            )
+                        }
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.04),
+                                    .init(color: .black, location: 0.94),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .onAppear { proxy.scrollTo(vm.activeTab.id, anchor: .center) }
+                    }
+                }
+
+                // Undo Closed Tab Toast
+                if let info = undoInfo {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                            .font(.caption.bold())
+                            .foregroundColor(.cyan)
+                        Text("Closed \"\(info.title)\"")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("Undo") {
+                            avHaptic(.light)
+                            undoWork?.cancel()
+                            undoInfo = nil
+                            onReopenClosed(info)
+                        }
+                        .font(.caption.bold())
+                        .foregroundColor(.cyan)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .avCapsule(true)
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                // Bottom Controls
+                HStack(spacing: 12) {
+                    Button {
+                        avHaptic(.light)
+                        onNewTab()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 50, height: 50)
+                            .avCircle()
+                    }
+                    .contextMenu {
+                        Button { onNewTab() } label: { Label("New Tab", systemImage: "plus") }
+                        if !vm.recentlyClosed.isEmpty {
+                            Section("Recently Closed Tabs") {
+                                ForEach(vm.recentlyClosed.prefix(6)) { closed in
+                                    Button { onReopenClosed(closed) } label: {
+                                        Label(closed.title, systemImage: "clock.arrow.circlepath")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 0) {
+                        Button {
+                            avHaptic(.light)
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { vm.isPrivate = true }
+                        } label: {
+                            Text("Private")
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundColor(vm.isPrivate ? .white : .white.opacity(0.62))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background {
+                                    if vm.isPrivate {
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.24))
+                                            .matchedGeometryEffect(id: "avSegPill", in: segNS)
+                                    }
+                                }
+                        }
+                        Button {
+                            avHaptic(.light)
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { vm.isPrivate = false }
+                        } label: {
+                            Text(normalLabel)
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundColor(!vm.isPrivate ? .white : .white.opacity(0.62))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background {
+                                    if !vm.isPrivate {
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.24))
+                                            .matchedGeometryEffect(id: "avSegPill", in: segNS)
+                                    }
+                                }
+                        }
+                    }
+                    .padding(4)
+                    .avCapsule(true)
+
+                    Button {
+                        avHaptic(.light)
+                        onDone()
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 50, height: 50)
+                            .background(Circle().fill(Color(avHex: vm.isPrivate ? "#7C5CFF" : "#34A9FF")))
+                            .shadow(color: Color.black.opacity(0.28), radius: 8, y: 3)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 14)
+                .opacity(switcherVisible ? 1 : 0)
+                .offset(y: switcherVisible ? 0 : 18)
+            }
+        }
+    }
+
+    private func tabCard(_ t: AvTab, singleSize: CGSize?) -> some View {
+        let isSingle = (singleSize != nil)
+        let cardW: CGFloat = singleSize?.width ?? max(120, (safeSize.width - 52) / 2)
+        let cardH: CGFloat = singleSize?.height ?? 248
+        let cornerR: CGFloat = isSingle ? 28 : 22
+        let isActive = (t.id == vm.activeTab.id)
+        let isHidden = (hiddenCardID == t.id)
+        let dx = dragOffsets[t.id] ?? 0
+
+        return VStack(spacing: isSingle ? 12 : 9) {
+            ZStack(alignment: .topTrailing) {
+                AvTabPreviewSurface(
+                    isStartPage: t.isStartPage,
+                    isPrivate: t.isPrivate,
+                    displayHost: t.displayHost,
+                    snapshot: t.snapshot,
+                    fullSize: fullSize,
+                    topInset: topInset,
+                    vm: vm,
+                    dlCount: dlCount
+                )
+                .frame(width: cardW, height: cardH, alignment: .top)
+                .clipped()
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: AvTabFramesKey.self,
+                            value: [t.id: proxy.frame(in: .named("avRoot"))]
+                        )
+                    }
+                )
+                .clipShape(RoundedRectangle(cornerRadius: cornerR, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                        .strokeBorder(
+                            .white.opacity((!isSingle && isActive) ? 0.55 : 0.20),
+                            lineWidth: (!isSingle && isActive) ? 1.4 : 0.8
+                        )
+                )
+                .shadow(color: .black.opacity(isSingle ? 0.36 : 0.28), radius: isSingle ? 20 : 10, y: isSingle ? 10 : 5)
+
+                // Hide '×' on single tab to match Safari cleanly
+                if !isSingle {
+                    Button { closeCard(t) } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(.black.opacity(0.60)))
+                            .overlay(Circle().strokeBorder(.white.opacity(0.32), lineWidth: 0.7))
+                    }
+                    .padding(9)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: cornerR, style: .continuous))
+            .onTapGesture {
+                avHaptic(.light)
+                onSelectTab(t)
+            }
+            .contextMenu {
+                Button { onDuplicateTab(t) } label: { Label("Duplicate Tab", systemImage: "plus.square.on.square") }
+                if !t.isStartPage && !t.urlString.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = t.urlString
+                        vm.showToast("Link copied")
+                    } label: { Label("Copy Link", systemImage: "doc.on.doc") }
+                    if let u = URL(string: t.urlString) {
+                        Button { UIApplication.shared.open(u) } label: { Label("Open in Safari", systemImage: "safari") }
+                    }
+                }
+                if vm.currentTabs.count > 1 {
+                    Button {
+                        avHaptic(.medium)
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { vm.closeOthers(keeping: t) }
+                    } label: { Label("Close Other Tabs", systemImage: "xmark.square") }
+                }
+                if !t.isStartPage || vm.currentTabs.count > 1 {
+                    Button(role: .destructive) { closeCard(t) } label: { Label("Close Tab", systemImage: "trash") }
+                }
+            }
+
+            // Safari-style label sitting BELOW the card
+            HStack(spacing: 6) {
+                Image(systemName: t.isStartPage ? "square.grid.3x3.fill" : "globe")
+                    .font(.system(size: isSingle ? 13 : 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.88))
+                Text(t.isStartPage ? "Start Page" : (t.title.isEmpty ? t.displayHost : t.title))
+                    .font(.system(size: isSingle ? 15 : 13, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            .opacity(switcherVisible ? 1 : 0)
+        }
+        .id(t.id)
+        .opacity(isHidden ? 0 : (switcherVisible ? max(0.22, 1.0 - Double(abs(dx) / 280.0)) : 0))
+        .scaleEffect(isHidden ? 1.0 : (switcherVisible ? 1.0 : 0.94))
+        .offset(x: dx)
+        .rotationEffect(.degrees(Double(dx / 26)))
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 18, coordinateSpace: .local)
+                .onChanged { val in
+                    guard !isSingle || !t.isStartPage else { return }
+                    guard abs(val.translation.width) > abs(val.translation.height) * 1.3 else { return }
+                    dragOffsets[t.id] = val.translation.width
+                }
+                .onEnded { val in
+                    guard let current = dragOffsets[t.id] else { return }
+                    if abs(current) > 105 || abs(val.predictedEndTranslation.width) > 250 {
+                        let dir: CGFloat = (current >= 0 ? 1 : -1)
+                        withAnimation(.easeOut(duration: 0.18)) { dragOffsets[t.id] = dir * 440 }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { closeCard(t) }
+                    } else {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) { dragOffsets[t.id] = 0 }
+                    }
+                }
+        )
+    }
+
+    private func closeCard(_ t: AvTab) {
+        avHaptic(.light)
+        let saved: AvClosedTabSnapshot? = (!t.isStartPage && !t.urlString.isEmpty)
+            ? AvClosedTabSnapshot(title: t.title, url: t.urlString, isPrivate: t.isPrivate, isStartPage: false)
+            : nil
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            dragOffsets.removeValue(forKey: t.id)
+            vm.close(t)
+        }
+        if let saved = saved {
+            undoWork?.cancel()
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { undoInfo = saved }
+            let w = DispatchWorkItem {
+                withAnimation(.easeOut(duration: 0.25)) { undoInfo = nil }
+            }
+            undoWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: w)
+        }
+    }
+}
+
 
 private struct AvFavTile: View {
     let item: AvFavorite
@@ -3886,12 +4539,15 @@ struct ContentView: View {
     @State private var tabFrames: [UUID: CGRect] = [:]
     @State private var morphing = false
     @State private var morphTab: AvTab?
-    @State private var morphRect: CGRect = .zero
-    @State private var morphCorner: CGFloat = 0
+    @State private var morphProgress: CGFloat = 0
+    @State private var morphTargetRect: CGRect = .zero
+    @State private var morphTargetCorner: CGFloat = 28
     @State private var morphSnapshot: UIImage?
-    @State private var morphIsSingle = false
     @State private var isTransitioning = false
-    @State private var rootSize: CGSize = UIScreen.main.bounds.size
+    @State private var safeSize: CGSize = CGSize(width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height - 81)
+    @State private var topInset: CGFloat = 47
+    @State private var botInset: CGFloat = 34
+    @State private var barDragX: CGFloat = 0
     @State private var showAddFav = false
     @State private var showShare = false
     @State private var showDownloads = false
@@ -3917,7 +4573,17 @@ struct ContentView: View {
         ZStack {
             Group {
                 if vm.activeTab.isStartPage {
-                    AvStartPage(vm: vm, dl: dl, onOpen: { openURL($0) }, onAddFav: { showAddFav = true }, onSettings: { showSettings = true }, onExport: { expFile = AvExportURL(url: $0) }, onPlay: { playFile = AvExportURL(url: $0) }, onPreview: { qlFile = AvExportURL(url: $0) })
+                    AvStartPage(
+                        vm: vm,
+                        dl: dl,
+                        chromeOpacity: switcherVisible ? 0 : 1,
+                        onOpen: { openURL($0) },
+                        onAddFav: { showAddFav = true },
+                        onSettings: { showSettings = true },
+                        onExport: { expFile = AvExportURL(url: $0) },
+                        onPlay: { playFile = AvExportURL(url: $0) },
+                        onPreview: { qlFile = AvExportURL(url: $0) }
+                    )
                 } else {
                     ZStack(alignment: .top) {
                         AvWebViewBox(webView: vm.activeTab.webView).ignoresSafeArea(vm.activeTab.isInWebFullscreen ? .all : .keyboard, edges: vm.activeTab.isInWebFullscreen ? .all : .bottom)
@@ -3929,11 +4595,10 @@ struct ContentView: View {
                 VStack { HStack(spacing: 8) { ProgressView().tint(.white); Text("Capturing full webpage...").font(.caption.bold()).foregroundColor(.white) }.padding(.horizontal, 16).padding(.vertical, 10).avCapsule(true).padding(.top, 14); Spacer() }
             } else if let toast = vm.toastMsg, !vm.activeTab.isInWebFullscreen, !showTabs {
                 VStack { HStack(spacing: 6) { Image(systemName: "checkmark.shield.fill").font(.caption.bold()).foregroundColor(.green); Text(toast).font(.caption.bold()).foregroundColor(.white) }.padding(.horizontal, 14).padding(.vertical, 7).avCapsule(true).padding(.top, 10); Spacer() }.transition(.move(edge: .top).combined(with: .opacity)).allowsHitTesting(false)
-            }
-            if !showTabs && !vm.activeTab.isInWebFullscreen {
+            }            if !vm.activeTab.isInWebFullscreen {
                 VStack(spacing: 8) {
                     Spacer()
-                    if focused && suggestions.hasAnyContent {
+                    if !showTabs && focused && suggestions.hasAnyContent {
                         AvSuggestionsTray(
                             engine: suggestions,
                             isPrivate: vm.isPrivate,
@@ -3958,7 +4623,6 @@ struct ContentView: View {
                         .padding(.horizontal, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; addr = vm.activeTab.urlString; withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { focused = true } } label: {
                             Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).lineLimit(1).padding(.horizontal, 18).frame(height: 36).avCapsule(true)
@@ -3967,17 +4631,27 @@ struct ContentView: View {
                         bottomBar.padding(.horizontal, 14).padding(.bottom, 8)
                     }
                 }
+                .opacity(switcherVisible ? 0 : 1)
+                .allowsHitTesting(!showTabs)
+                .zIndex(25)
                 .animation(.spring(response: 0.3, dampingFraction: 0.85), value: compactPill)
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: focused)
                 .animation(.spring(response: 0.24, dampingFraction: 0.88), value: suggestions.hasAnyContent)
             }
+
             if showTabs {
                 AvTabSwitcher(
                     vm: vm,
+                    dlCount: dl.items.count,
+                    safeSize: safeSize,
+                    fullSize: fullScreenSize,
+                    topInset: topInset,
                     switcherVisible: switcherVisible,
                     hiddenCardID: morphing ? morphTab?.id : nil,
                     onSelectTab: { tab in zoomInToTab(tab) },
                     onNewTab: { zoomInNewTab() },
+                    onDuplicateTab: { tab in duplicateAndOpenTab(tab) },
+                    onReopenClosed: { info in reopenClosedTab(info) },
                     onDone: { zoomInToTab(vm.activeTab) },
                     onDownloads: {
                         switcherVisible = false
@@ -3996,20 +4670,23 @@ struct ContentView: View {
                 AvTabMorphCard(
                     tab: t,
                     snapshot: morphSnapshot,
-                    favorites: vm.favorites,
-                    rect: morphRect,
-                    cornerRadius: morphCorner,
-                    isSingle: morphIsSingle
+                    vm: vm,
+                    dlCount: dl.items.count,
+                    progress: morphProgress,
+                    fromRect: fullScreenRect,
+                    toRect: morphTargetRect,
+                    toCorner: morphTargetCorner,
+                    fullSize: fullScreenSize,
+                    topInset: topInset
                 )
                 .zIndex(20)
             }
         }
         .coordinateSpace(name: "avRoot")
         .onPreferenceChange(AvTabFramesKey.self) { frames in tabFrames = frames }
-        .onAppear { rootSize = geo.size }
-        .onChange(of: geo.size) { newSize in
-            if !kb.isVisible { rootSize = newSize }
-        }
+        .onAppear { captureMetrics(from: geo) }
+        .onChange(of: geo.size) { _ in if !kb.isVisible { captureMetrics(from: geo) } }
+
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
         .preferredColorScheme(.dark)
@@ -4100,7 +4777,32 @@ struct ContentView: View {
                     }
                 }
             }.padding(.horizontal, 14).frame(height: 48).avCapsule(!vm.activeTab.isStartPage || focused)
-            .contentShape(Capsule()).onTapGesture { if !focused { addr = vm.activeTab.isStartPage ? "" : vm.activeTab.urlString; focused = true } }
+            .offset(x: barDragX)
+            .contentShape(Capsule())
+            .onTapGesture { if !focused { addr = vm.activeTab.isStartPage ? "" : vm.activeTab.urlString; focused = true } }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 18, coordinateSpace: .local)
+                    .onChanged { val in
+                        guard !focused else { return }
+                        if abs(val.translation.width) > abs(val.translation.height) * 1.3 && vm.currentTabs.count > 1 {
+                            barDragX = val.translation.width * 0.42
+                        }
+                    }
+                    .onEnded { val in
+                        guard !focused else { return }
+                        let dx = val.translation.width
+                        let dy = val.translation.height
+                        if dy < -36 && abs(dy) > abs(dx) * 1.4 {
+                            barDragX = 0
+                            openTabSwitcher()
+                        } else if abs(dx) > 56 && abs(dx) > abs(dy) * 1.3 && vm.currentTabs.count > 1 {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { barDragX = 0 }
+                            switchAdjacentTab(step: dx < 0 ? 1 : -1)
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { barDragX = 0 }
+                        }
+                    }
+            )
             if focused {
                 Button { suggestions.clear(); focused = false } label: { Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.white).frame(width: 48, height: 48).avCircle(true) }
             } else {
@@ -4217,37 +4919,197 @@ struct ContentView: View {
         vm.activeTab.loadInput(raw)
     }
 
+    private var fullScreenSize: CGSize {
+        CGSize(width: safeSize.width, height: safeSize.height + topInset + botInset)
+    }
+
+    private var fullScreenRect: CGRect {
+        CGRect(x: 0, y: -topInset, width: fullScreenSize.width, height: fullScreenSize.height)
+    }
+
+    private func captureMetrics(from geo: GeometryProxy) {
+        if geo.size.width > 50 && geo.size.height > 100 {
+            safeSize = geo.size
+        }
+        if geo.safeAreaInsets.top > 0 || geo.safeAreaInsets.bottom > 0 {
+            topInset = geo.safeAreaInsets.top
+            botInset = geo.safeAreaInsets.bottom
+        }
+    }
+
+    private func switchAdjacentTab(step: Int) {
+        let list = vm.currentTabs
+        guard list.count > 1, let idx = list.firstIndex(where: { $0.id == vm.activeTab.id }) else { return }
+        let next = (idx + step + list.count) % list.count
+        avHaptic(.light)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            vm.select(list[next])
+            addr = list[next].urlString
+        }
+    }
+
     private func openTabSwitcher() {
         guard !isTransitioning else { return }
         isTransitioning = true
         focused = false
+        suggestions.clear()
         avHaptic(.light)
         let active = vm.activeTab
-        active.captureTabSnapshot {
-            let full = CGRect(origin: .zero, size: rootSize)
+
+        let beginZoom: (UIImage?) -> Void = { snap in
+            if let snap = snap { active.snapshot = snap }
             morphTab = active
-            morphSnapshot = active.snapshot
-            morphIsSingle = (vm.currentTabs.count == 1)
-            morphRect = full
-            morphCorner = 0
+            morphSnapshot = snap ?? active.snapshot
+            morphTargetRect = tabFrames[active.id] ?? fallbackCardRect(for: active)
+            morphTargetCorner = (vm.currentTabs.count == 1) ? 28 : 22
+            morphProgress = 0
             morphing = true
             switcherVisible = false
             showTabs = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                let target = tabFrames[active.id] ?? fallbackCardRect(for: active, in: rootSize)
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                    switcherVisible = true
-                    morphRect = target
-                    morphCorner = 22
+
+            DispatchQueue.main.async {
+                if let measured = tabFrames[active.id] {
+                    morphTargetRect = measured
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) {
+                withAnimation(.spring(response: 0.39, dampingFraction: 0.89)) {
+                    switcherVisible = true
+                    morphProgress = 1
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
                     morphing = false
                     morphTab = nil
                     isTransitioning = false
                 }
             }
         }
+
+        if active.isStartPage {
+            let img = avRenderStartPageSnapshot(
+                vm: vm,
+                dlCount: dl.items.count,
+                fullSize: fullScreenSize,
+                topInset: topInset
+            )
+            beginZoom(img)
+        } else {
+            active.captureTabSnapshot { beginZoom(active.snapshot) }
+        }
     }
+
+    private func zoomInToTab(_ tab: AvTab) {
+        guard !isTransitioning else { return }
+        isTransitioning = true
+        avHaptic(.light)
+        if tab.isStartPage {
+            tab.snapshot = avRenderStartPageSnapshot(
+                vm: vm,
+                dlCount: dl.items.count,
+                fullSize: fullScreenSize,
+                topInset: topInset
+            )
+        }
+        let start = tabFrames[tab.id] ?? fallbackCardRect(for: tab)
+        morphTargetCorner = (vm.currentTabs.count == 1) ? 28 : 22
+        vm.select(tab)
+        morphTab = tab
+        morphSnapshot = tab.snapshot
+        morphTargetRect = start
+        morphProgress = 1
+        morphing = true
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.90)) {
+            switcherVisible = false
+            morphProgress = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.39) {
+            showTabs = false
+            morphing = false
+            morphTab = nil
+            isTransitioning = false
+        }
+    }
+
+    private func zoomInNewTab() {
+        let nt = vm.newTab()
+        let start = CGRect(
+            x: fullScreenSize.width / 2 - 58,
+            y: max(120, safeSize.height - 190),
+            width: 116,
+            height: 150
+        )
+        zoomInFreshTab(nt, from: start)
+    }
+
+    private func duplicateAndOpenTab(_ source: AvTab) {
+        let start = tabFrames[source.id] ?? fallbackCardRect(for: source)
+        let copy = vm.duplicate(source)
+        zoomInFreshTab(copy, from: start)
+    }
+
+    private func reopenClosedTab(_ info: AvClosedTabSnapshot) {
+        vm.recentlyClosed.removeAll { $0.id == info.id }
+        let restored = vm.newTab(info.isPrivate)
+        if !info.isStartPage && !info.url.isEmpty {
+            restored.loadInput(info.url)
+        }
+        let start = CGRect(
+            x: fullScreenSize.width / 2 - 58,
+            y: max(120, safeSize.height - 190),
+            width: 116,
+            height: 150
+        )
+        zoomInFreshTab(restored, from: start)
+    }
+
+    private func zoomInFreshTab(_ tab: AvTab, from startRect: CGRect) {
+        guard !isTransitioning else { return }
+        isTransitioning = true
+        avHaptic(.light)
+        if tab.isStartPage {
+            tab.snapshot = avRenderStartPageSnapshot(
+                vm: vm,
+                dlCount: dl.items.count,
+                fullSize: fullScreenSize,
+                topInset: topInset
+            )
+        }
+        morphTab = tab
+        morphSnapshot = tab.snapshot
+        morphTargetRect = startRect
+        morphTargetCorner = 24
+        morphProgress = 1
+        morphing = true
+        withAnimation(.spring(response: 0.37, dampingFraction: 0.89)) {
+            switcherVisible = false
+            morphProgress = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
+            showTabs = false
+            morphing = false
+            morphTab = nil
+            isTransitioning = false
+        }
+    }
+
+    private func fallbackCardRect(for tab: AvTab) -> CGRect {
+        let list = vm.currentTabs
+        if list.count <= 1 {
+            let sz = avSingleCardSize(safeSize: safeSize, fullSize: fullScreenSize)
+            let x = (safeSize.width - sz.width) / 2
+            let y = 64 + max(10, (safeSize.height - 140 - sz.height - 32) / 2)
+            return CGRect(x: x, y: y, width: sz.width, height: sz.height)
+        }
+        let idx = list.firstIndex(where: { $0.id == tab.id }) ?? 0
+        let col = CGFloat(idx % 2)
+        let row = CGFloat(idx / 2)
+        let pad: CGFloat = 18
+        let gap: CGFloat = 16
+        let w = max(120, (safeSize.width - pad * 2 - gap) / 2)
+        let h: CGFloat = 248
+        let y = min(max(82, 82 + row * (h + 50)), max(82, safeSize.height - h - 110))
+        return CGRect(x: pad + col * (w + gap), y: y, width: w, height: h)
+    }
+}
+
 
     private func zoomInToTab(_ tab: AvTab) {
         guard !isTransitioning else { return }
