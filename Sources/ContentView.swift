@@ -2950,26 +2950,302 @@ private struct AvTabSwitcher: View {
 }
 
 
+private final class AvFaviconCache {
+    static let shared = AvFaviconCache()
+    private let mem = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: [(UIImage?) -> Void]] = [:]
+    private let diskDir: URL
+
+    private init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        diskDir = base.appendingPathComponent("AvFavicons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+
+    private func fileURL(for key: String) -> URL {
+        let safe = Data(key.utf8).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+        return diskDir.appendingPathComponent("\(String(safe.prefix(90))).png")
+    }
+
+    static func faviconURL(for siteURL: String) -> URL? {
+        guard let host = URL(string: siteURL)?.host, !host.isEmpty else { return nil }
+        return URL(string: "https://www.google.com/s2/favicons?sz=128&domain=\(host)")
+    }
+
+    func cachedImage(for siteURL: String) -> UIImage? {
+        guard let url = Self.faviconURL(for: siteURL) else { return nil }
+        let key = url.absoluteString as NSString
+        if let hit = mem.object(forKey: key) { return hit }
+        let f = fileURL(for: url.absoluteString)
+        if let data = try? Data(contentsOf: f), let img = UIImage(data: data) {
+            mem.setObject(img, forKey: key)
+            return img
+        }
+        return nil
+    }
+
+    func load(for siteURL: String, completion: @escaping (UIImage?) -> Void) {
+        if let hit = cachedImage(for: siteURL) {
+            completion(hit)
+            return
+        }
+        guard let url = Self.faviconURL(for: siteURL) else {
+            completion(nil)
+            return
+        }
+        let key = url.absoluteString
+        lock.lock()
+        if inFlight[key] != nil {
+            inFlight[key]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[key] = [completion]
+        lock.unlock()
+
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            let img = data.flatMap { UIImage(data: $0) }
+            if let img = img, let png = img.pngData() {
+                self.mem.setObject(img, forKey: key as NSString)
+                try? png.write(to: self.fileURL(for: key))
+            }
+            self.lock.lock()
+            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            self.lock.unlock()
+            DispatchQueue.main.async { callbacks.forEach { $0(img) } }
+        }.resume()
+    }
+
+    func prefetch(favorites: [AvFavorite]) {
+        for fav in favorites { load(for: fav.url) { _ in } }
+    }
+}
+
+private struct AvWallpaperCanvas: View {
+    let size: CGSize
+    let priv: Bool
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: priv
+                    ? [Color(avHex: "#1C1F2B"), Color(avHex: "#12141C")]
+                    : [Color(avHex: "#D6A3AD"), Color(avHex: "#452336"), Color(avHex: "#4B5D6B")],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Path { p in
+                p.move(to: CGPoint(x: size.width * 0.72, y: 0))
+                p.addLine(to: CGPoint(x: size.width, y: 0))
+                p.addLine(to: CGPoint(x: size.width, y: size.height))
+                p.addLine(to: CGPoint(x: size.width * 0.18, y: size.height))
+                p.closeSubpath()
+            }
+            .fill(
+                LinearGradient(
+                    colors: priv
+                        ? [Color(avHex: "#2C3245").opacity(0.6), Color(avHex: "#181C26").opacity(0.9)]
+                        : [Color(avHex: "#3B1F30").opacity(0.85), Color(avHex: "#5A6C7A").opacity(0.75)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+        .frame(width: max(1, size.width), height: max(1, size.height))
+    }
+}
+
+private struct AvWallpaper: View {
+    var priv: Bool
+    var body: some View {
+        GeometryReader { g in
+            AvWallpaperCanvas(size: g.size, priv: priv)
+        }
+        .ignoresSafeArea()
+    }
+}
+
 private struct AvFavTile: View {
     let item: AvFavorite
     var size: CGFloat = 68
-    private var favURL: URL? { URL(string: item.url)?.host.flatMap { URL(string: "https://www.google.com/s2/favicons?sz=128&domain=\($0)") } }
+    var forSnapshot: Bool = false
+    @State private var loaded: UIImage?
+
+    private var displayImage: UIImage? {
+        forSnapshot
+            ? AvFaviconCache.shared.cachedImage(for: item.url)
+            : (loaded ?? AvFaviconCache.shared.cachedImage(for: item.url))
+    }
+
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(Color(avHex: item.colorHex))
-            if let u = favURL {
-                AsyncImage(url: u) { ph in
-                    if case .success(let img) = ph { ZStack { RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(.white); img.resizable().scaledToFit().frame(width: size * 0.62, height: size * 0.62) } }
-                    else { Text(String(item.title.prefix(1)).uppercased()).font(.system(size: size * 0.45, weight: .semibold, design: .rounded)).foregroundColor(.white) }
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(Color(avHex: item.colorHex))
+            if let img = displayImage {
+                ZStack {
+                    RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(.white)
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size * 0.62, height: size * 0.62)
                 }
-            } else { Text(String(item.title.prefix(1)).uppercased()).font(.system(size: size * 0.45, weight: .semibold, design: .rounded)).foregroundColor(.white) }
-        }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)).shadow(color: .black.opacity(0.22), radius: 5, y: 3)
+            } else {
+                Text(String(item.title.prefix(1)).uppercased())
+                    .font(.system(size: size * 0.45, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        .shadow(color: .black.opacity(0.22), radius: 5, y: 3)
+        .onAppear {
+            guard !forSnapshot, displayImage == nil else { return }
+            AvFaviconCache.shared.load(for: item.url) { img in
+                if let img = img { loaded = img }
+            }
+        }
+    }
+}
+
+private struct AvStartPageSnapshotView: View {
+    let fullSize: CGSize
+    let topInset: CGFloat
+    let isPrivate: Bool
+    let showWhatsNew: Bool
+    let showAllFavs: Bool
+    let favorites: [AvFavorite]
+    let section: AvStartSection
+    let readingCount: Int
+    let historyCount: Int
+    let downloadsCount: Int
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            AvWallpaperCanvas(size: fullSize, priv: isPrivate)
+            VStack(alignment: .leading, spacing: 20) {
+                Spacer().frame(height: max(16, topInset + 68))
+
+                switch section {
+                case .favorites:
+                    if showWhatsNew {
+                        ZStack(alignment: .topTrailing) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("What's New in Browser")
+                                    .font(.title3.bold())
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                HStack(alignment: .top, spacing: 12) {
+                                    Image(systemName: "circle.lefthalf.filled")
+                                        .font(.title2)
+                                        .foregroundColor(.blue)
+                                        .frame(width: 38, height: 38)
+                                        .background(Circle().fill(Color.blue.opacity(0.25)))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("Adaptive Dark Mode")
+                                            .font(.headline)
+                                            .foregroundColor(.white)
+                                        Text("Apply a dark theme to light websites automatically.")
+                                            .font(.subheadline)
+                                            .foregroundColor(.white.opacity(0.75))
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .padding(18)
+                            .background(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .fill(Color.black.opacity(0.38))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.2), lineWidth: 0.8)
+                            )
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.black.opacity(0.7), .white.opacity(0.75))
+                                .padding(12)
+                        }
+                    }
+
+                    HStack {
+                        Text(isPrivate ? "Private Favorites" : "Favorites")
+                            .font(.title2.bold())
+                            .foregroundColor(.white)
+                        Spacer()
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.trailing, 8)
+                        HStack(spacing: 4) {
+                            Text(showAllFavs ? "Show Less" : "Show More").font(.subheadline.bold())
+                            Image(systemName: showAllFavs ? "chevron.down" : "chevron.right").font(.caption.bold())
+                        }
+                        .foregroundColor(.white.opacity(0.92))
+                    }
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4),
+                        spacing: 18
+                    ) {
+                        ForEach(showAllFavs ? favorites : Array(favorites.prefix(8))) { item in
+                            VStack(spacing: 7) {
+                                AvFavTile(item: item, forSnapshot: true)
+                                Text(item.title)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .frame(height: 32, alignment: .top)
+                            }
+                        }
+                    }
+
+                case .bookmarks:
+                    snapshotSection(title: "Bookmarks", subtitle: "\(favorites.count) saved", icon: "book.fill")
+                case .readingList:
+                    snapshotSection(title: "Reading List", subtitle: "\(readingCount) saved pages", icon: "eyeglasses")
+                case .history:
+                    snapshotSection(title: "History", subtitle: "\(historyCount) entries", icon: "clock.fill")
+                case .downloads:
+                    snapshotSection(title: "Downloads", subtitle: "\(downloadsCount) files", icon: "arrow.down.circle.fill")
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+        }
+        .frame(width: fullSize.width, height: fullSize.height)
+        .clipped()
+    }
+
+    private func snapshotSection(title: String, subtitle: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.title2.bold()).foregroundColor(.white)
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title2)
+                    .foregroundColor(.white.opacity(0.88))
+                Text(subtitle)
+                    .font(.subheadline.bold())
+                    .foregroundColor(.white.opacity(0.82))
+                Spacer()
+            }
+            .padding(20)
+            .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.black.opacity(0.36)))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+        }
     }
 }
 
 private struct AvStartPage: View {
     @ObservedObject var vm: AvBrowserStore
     @ObservedObject var dl: AvDownloadManager
+    var chromeOpacity: Double = 1.0
     var onOpen: (String) -> Void
     var onAddFav: () -> Void
     var onSettings: () -> Void
@@ -2987,17 +3263,33 @@ private struct AvStartPage: View {
                         ForEach(AvStartSection.allCases, id: \.self) { sec in
                             Button { withAnimation { vm.startSection = sec } } label: {
                                 ZStack(alignment: .topTrailing) {
-                                    Image(systemName: sec.iconName).font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
-                                        .frame(maxWidth: .infinity).frame(height: 38).background(Capsule().fill(vm.startSection == sec ? Color.black.opacity(0.28) : Color.clear))
-                                    if sec == .downloads && dl.activeCount > 0 { Circle().fill(.blue).frame(width: 8, height: 8).offset(x: -8, y: 6) }
+                                    Image(systemName: sec.iconName)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 38)
+                                        .background(Capsule().fill(vm.startSection == sec ? Color.black.opacity(0.28) : Color.clear))
+                                    if sec == .downloads && dl.activeCount > 0 {
+                                        Circle().fill(.blue).frame(width: 8, height: 8).offset(x: -8, y: 6)
+                                    }
                                 }
                             }
                         }
-                    }.padding(4).avCapsule()
-                    Button(action: onSettings) {
-                        Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "gearshape.fill").font(.system(size: 17, weight: .semibold)).foregroundColor(vm.adBlocker ? .green : .white).frame(width: 44, height: 44).avCircle()
                     }
-                }.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 14)
+                    .padding(4)
+                    .avCapsule()
+                    Button(action: onSettings) {
+                        Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "gearshape.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(vm.adBlocker ? .green : .white)
+                            .frame(width: 44, height: 44)
+                            .avCircle()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
+                .opacity(chromeOpacity)
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 20) {
@@ -3008,11 +3300,16 @@ private struct AvStartPage: View {
                         case .history: historyView
                         case .downloads: downloadsView
                         }
-                    }.padding(.horizontal, 16).padding(.bottom, 110)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 110)
                 }
             }
         }
+        .onAppear { AvFaviconCache.shared.prefetch(favorites: vm.favorites) }
+        .onChange(of: vm.favorites.map(\.url)) { _ in AvFaviconCache.shared.prefetch(favorites: vm.favorites) }
     }
+
     private var favView: some View {
         VStack(alignment: .leading, spacing: 20) {
             if vm.showWhatsNew {
@@ -3026,13 +3323,16 @@ private struct AvStartPage: View {
                                 Text("Apply a dark theme to light websites automatically.").font(.subheadline).foregroundColor(.white.opacity(0.75))
                             }
                         }
-                    }.padding(18).background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.ultraThinMaterial).overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.black.opacity(0.28))))
+                    }
+                    .padding(18)
+                    .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.ultraThinMaterial).overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.black.opacity(0.28))))
                     .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.2), lineWidth: 0.8))
                     Button { withAnimation { vm.showWhatsNew = false } } label: { Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.black.opacity(0.7), .white.opacity(0.75)) }.padding(12)
                 }
             }
             HStack {
-                Text(vm.isPrivate ? "Private Favorites" : "Favorites").font(.title2.bold()).foregroundColor(.white); Spacer()
+                Text(vm.isPrivate ? "Private Favorites" : "Favorites").font(.title2.bold()).foregroundColor(.white)
+                Spacer()
                 Button(action: onAddFav) { Image(systemName: "plus.circle.fill").font(.system(size: 18)).foregroundColor(.white.opacity(0.85)) }.padding(.trailing, 8)
                 Button { withAnimation { vm.showAllFavs.toggle() } } label: {
                     HStack(spacing: 4) { Text(vm.showAllFavs ? "Show Less" : "Show More").font(.subheadline.bold()); Image(systemName: vm.showAllFavs ? "chevron.down" : "chevron.right").font(.caption.bold()) }.foregroundColor(.white.opacity(0.92))
@@ -3041,8 +3341,12 @@ private struct AvStartPage: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 18) {
                 ForEach(vm.showAllFavs ? vm.favorites : Array(vm.favorites.prefix(8))) { item in
                     Button { onOpen(item.url) } label: {
-                        VStack(spacing: 7) { AvFavTile(item: item); Text(item.title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(height: 32, alignment: .top) }
-                    }.contextMenu {
+                        VStack(spacing: 7) {
+                            AvFavTile(item: item)
+                            Text(item.title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(height: 32, alignment: .top)
+                        }
+                    }
+                    .contextMenu {
                         Button { onOpen(item.url) } label: { Label("Open", systemImage: "safari") }
                         Button(role: .destructive) { vm.favorites.removeAll { $0.id == item.id } } label: { Label("Remove", systemImage: "trash") }
                     }
@@ -3142,508 +3446,6 @@ private struct AvStartPage: View {
     private func empty(_ s: String) -> some View { Text(s).font(.subheadline).foregroundColor(.white.opacity(0.7)).frame(maxWidth: .infinity).padding(.vertical, 20) }
 }
 
-private func avHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
-    UIImpactFeedbackGenerator(style: style).impactOccurred()
-}
-
-private struct AvTabFramesKey: PreferenceKey {
-    static var defaultValue: [UUID: CGRect] = [:]
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue()) { _, new in new }
-    }
-}
-
-private struct AvClosedTabSnapshot: Equatable {
-    let title: String
-    let url: String
-    let isPrivate: Bool
-}
-
-private struct AvTabPreviewSurface: View {
-    let isStartPage: Bool
-    let isPrivate: Bool
-    let displayHost: String
-    let snapshot: UIImage?
-    let favorites: [AvFavorite]
-    var isLarge: Bool = false
-
-    var body: some View {
-        Group {
-            if isStartPage {
-                ZStack {
-                    AvWallpaper(priv: isPrivate)
-                    VStack(alignment: .leading, spacing: isLarge ? 12 : 8) {
-                        Text(isPrivate ? "Private Favorites" : "Favorites")
-                            .font(.system(size: isLarge ? 16 : 10, weight: .bold))
-                            .foregroundColor(.white)
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: isLarge ? 10 : 6), count: 4),
-                            spacing: isLarge ? 12 : 8
-                        ) {
-                            ForEach(favorites.prefix(8)) { fav in
-                                AvFavTile(item: fav, size: isLarge ? 48 : 28)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(isLarge ? 16 : 10)
-                }
-            } else if let s = snapshot {
-                Image(uiImage: s)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [Color(avHex: "#202733"), Color(avHex: "#151922")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    VStack(spacing: 8) {
-                        Image(systemName: "globe")
-                            .font(.system(size: isLarge ? 36 : 26, weight: .light))
-                            .foregroundColor(.white.opacity(0.65))
-                        if !displayHost.isEmpty {
-                            Text(displayHost)
-                                .font(.caption.bold())
-                                .foregroundColor(.white.opacity(0.82))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(.white.opacity(0.12)))
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding()
-                }
-            }
-        }
-    }
-}
-
-private struct AvTabMorphCard: View {
-    let tab: AvTab
-    let snapshot: UIImage?
-    let favorites: [AvFavorite]
-    let rect: CGRect
-    let cornerRadius: CGFloat
-    let isSingle: Bool
-
-    var body: some View {
-        AvTabPreviewSurface(
-            isStartPage: tab.isStartPage,
-            isPrivate: tab.isPrivate,
-            displayHost: tab.displayHost,
-            snapshot: snapshot,
-            favorites: favorites,
-            isLarge: isSingle
-        )
-        .frame(width: max(1, rect.width), height: max(1, rect.height), alignment: .top)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(
-                    .white.opacity(cornerRadius > 4 ? 0.45 : 0.0),
-                    lineWidth: cornerRadius > 4 ? 1.2 : 0
-                )
-        )
-        .shadow(color: .black.opacity(cornerRadius > 4 ? 0.45 : 0.0), radius: cornerRadius > 4 ? 18 : 0, y: 8)
-        .position(x: rect.midX, y: rect.midY)
-        .allowsHitTesting(false)
-    }
-}
-
-private struct AvTabSwitcher: View {
-    @ObservedObject var vm: AvBrowserStore
-    var switcherVisible: Bool
-    var hiddenCardID: UUID?
-    var onSelectTab: (AvTab) -> Void
-    var onNewTab: () -> Void
-    var onDone: () -> Void
-    var onDownloads: () -> Void
-    var onSettings: () -> Void
-
-    @Namespace private var segNS
-    @State private var searching = false
-    @State private var q = ""
-    @State private var dragOffsets: [UUID: CGFloat] = [:]
-    @State private var undoInfo: AvClosedTabSnapshot?
-    @State private var undoWork: DispatchWorkItem?
-
-    private var tabs: [AvTab] {
-        q.isEmpty
-            ? vm.currentTabs
-            : vm.currentTabs.filter {
-                $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q)
-            }
-    }
-
-    var body: some View {
-        ZStack {
-            // Animated backdrop tinted by Private vs Normal mode
-            ZStack {
-                LinearGradient(
-                    colors: vm.isPrivate
-                        ? [Color(avHex: "#211C33"), Color(avHex: "#0F0E16")]
-                        : [Color(avHex: "#2D3642"), Color(avHex: "#151B22")],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                RadialGradient(
-                    colors: [(vm.isPrivate ? Color.purple : Color.blue).opacity(0.18), .clear],
-                    center: .top,
-                    startRadius: 20,
-                    endRadius: 420
-                )
-            }
-            .ignoresSafeArea()
-            .opacity(switcherVisible ? 1 : 0)
-
-            VStack(spacing: 0) {
-                // Header
-                HStack(spacing: 12) {
-                    if searching {
-                        HStack {
-                            Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.75))
-                            TextField("Search Tabs", text: $q).foregroundColor(.white)
-                            Button {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                    q = ""
-                                    searching = false
-                                }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.7))
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(height: 46)
-                        .avCapsule()
-                    } else {
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { searching = true }
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 19, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 46, height: 46)
-                                .avCircle()
-                        }
-                        Spacer()
-                        Text(
-                            vm.isPrivate
-                                ? "Private Browsing"
-                                : "\(vm.currentTabs.count) Open Tab\(vm.currentTabs.count == 1 ? "" : "s")"
-                        )
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
-                        .lineLimit(1)
-                        Spacer()
-                    }
-                    Menu {
-                        Button { onNewTab() } label: { Label("New Tab", systemImage: "plus") }
-                        Button { onDownloads() } label: { Label("Downloads", systemImage: "arrow.down.circle") }
-                        Button { onSettings() } label: { Label("Settings", systemImage: "gearshape") }
-                        Divider()
-                        Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker", systemImage: "shield.lefthalf.filled") }
-                        Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker", systemImage: "hand.raised.fill") }
-                        Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode", systemImage: "iphone") }
-                        Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
-                        Divider()
-                        Button(role: .destructive) {
-                            avHaptic(.medium)
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { vm.closeAll() }
-                        } label: { Label("Close All Tabs", systemImage: "xmark.square") }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 46, height: 46)
-                            .avCircle()
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-                .opacity(switcherVisible ? 1 : 0)
-                .offset(y: switcherVisible ? 0 : -14)
-
-                // Tab Grid with Soft Edge Fade Masks + Sliding Private/Normal Pager
-                ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        Group {
-                            if tabs.count == 1, let s = tabs.first {
-                                VStack(spacing: 18) {
-                                    tabCard(s, true)
-                                    Button {
-                                        avHaptic(.light)
-                                        onNewTab()
-                                    } label: {
-                                        Label("Open New Tab", systemImage: "plus")
-                                            .font(.subheadline.bold())
-                                            .foregroundColor(.white.opacity(0.92))
-                                            .padding(.horizontal, 18)
-                                            .padding(.vertical, 10)
-                                            .avCapsule()
-                                    }
-                                    .opacity(switcherVisible ? 1 : 0)
-                                }
-                                .padding(.top, 20)
-                                .padding(.horizontal, 52)
-                                .padding(.bottom, 22)
-                            } else {
-                                LazyVGrid(
-                                    columns: [
-                                        GridItem(.flexible(), spacing: 16),
-                                        GridItem(.flexible(), spacing: 16)
-                                    ],
-                                    spacing: 18
-                                ) {
-                                    ForEach(tabs) { tabCard($0, false) }
-                                }
-                                .padding(.top, 18)
-                                .padding(.horizontal, 18)
-                                .padding(.bottom, 22)
-                            }
-                        }
-                        .id(vm.isPrivate)
-                        .transition(
-                            .asymmetric(
-                                insertion: .move(edge: vm.isPrivate ? .trailing : .leading).combined(with: .opacity),
-                                removal: .move(edge: vm.isPrivate ? .leading : .trailing).combined(with: .opacity)
-                            )
-                        )
-                    }
-                    .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: .black, location: 0.045),
-                                .init(color: .black, location: 0.94),
-                                .init(color: .clear, location: 1.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .onAppear { proxy.scrollTo(vm.activeTab.id, anchor: .center) }
-                }
-
-                // Undo Closed Tab Toast
-                if let info = undoInfo {
-                    HStack(spacing: 10) {
-                        Image(systemName: "arrow.uturn.backward.circle.fill")
-                            .font(.caption.bold())
-                            .foregroundColor(.cyan)
-                        Text("Closed \"\(info.title)\"")
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button("Undo") {
-                            avHaptic(.light)
-                            undoWork?.cancel()
-                            undoInfo = nil
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                                let restored = vm.newTab(info.isPrivate)
-                                restored.loadInput(info.url)
-                            }
-                        }
-                        .font(.caption.bold())
-                        .foregroundColor(.cyan)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .avCapsule(true)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                // Bottom Controls
-                HStack(spacing: 12) {
-                    Button {
-                        avHaptic(.light)
-                        onNewTab()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 50, height: 50)
-                            .avCircle()
-                    }
-                    HStack(spacing: 0) {
-                        Button {
-                            avHaptic(.light)
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { vm.isPrivate = true }
-                        } label: {
-                            Text("Private")
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundColor(vm.isPrivate ? .white : .white.opacity(0.58))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 42)
-                                .background {
-                                    if vm.isPrivate {
-                                        Capsule()
-                                            .fill(Color.purple.opacity(0.45))
-                                            .matchedGeometryEffect(id: "avSegPill", in: segNS)
-                                    }
-                                }
-                        }
-                        Button {
-                            avHaptic(.light)
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { vm.isPrivate = false }
-                        } label: {
-                            Text(vm.normalTabs.count == 1 ? "1 Tab" : "\(vm.normalTabs.count) Tabs")
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundColor(!vm.isPrivate ? .white : .white.opacity(0.58))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 42)
-                                .background {
-                                    if !vm.isPrivate {
-                                        Capsule()
-                                            .fill(Color.white.opacity(0.24))
-                                            .matchedGeometryEffect(id: "avSegPill", in: segNS)
-                                    }
-                                }
-                        }
-                    }
-                    .padding(4)
-                    .avCapsule(true)
-                    Button {
-                        avHaptic(.light)
-                        onDone()
-                    } label: {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 50, height: 50)
-                            .background(Circle().fill(vm.isPrivate ? Color.purple : Color.blue))
-                            .shadow(color: (vm.isPrivate ? Color.purple : Color.blue).opacity(0.45), radius: 8, y: 3)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 14)
-                .opacity(switcherVisible ? 1 : 0)
-                .offset(y: switcherVisible ? 0 : 20)
-            }
-        }
-    }
-
-    private func tabCard(_ t: AvTab, _ single: Bool) -> some View {
-        let sel = (t.id == vm.activeTab.id)
-        let isHidden = (hiddenCardID == t.id)
-        let dx = dragOffsets[t.id] ?? 0
-        let accent: Color = vm.isPrivate ? .purple : .blue
-
-        return ZStack(alignment: .topTrailing) {
-            AvTabPreviewSurface(
-                isStartPage: t.isStartPage,
-                isPrivate: t.isPrivate,
-                displayHost: t.displayHost,
-                snapshot: t.snapshot,
-                favorites: vm.favorites,
-                isLarge: single
-            )
-            .frame(height: single ? 420 : 225)
-            .frame(maxWidth: .infinity)
-            .overlay(alignment: .bottom) {
-                HStack(spacing: 6) {
-                    Image(systemName: t.isStartPage ? "square.grid.3x3.fill" : "globe")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.92))
-                    Text(t.isStartPage ? "Start Page" : (t.title.isEmpty ? t.displayHost : t.title))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 18)
-                .padding(.bottom, 8)
-                .background(
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.75)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-            }
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: AvTabFramesKey.self,
-                        value: [t.id: proxy.frame(in: .named("avRoot"))]
-                    )
-                }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(
-                        sel ? accent.opacity(0.95) : .white.opacity(0.22),
-                        lineWidth: sel ? 2.4 : 0.9
-                    )
-            )
-            .shadow(color: sel ? accent.opacity(0.42) : .black.opacity(0.32), radius: sel ? 12 : 6, y: 4)
-
-            Button { closeCard(t) } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(.black.opacity(0.62)))
-                    .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 0.8))
-            }
-            .padding(9)
-            .contentShape(Rectangle())
-        }
-        .id(t.id)
-        .opacity(isHidden ? 0 : (switcherVisible ? max(0.2, 1.0 - Double(abs(dx) / 280.0)) : 0))
-        .scaleEffect(isHidden ? 1.0 : (switcherVisible ? 1.0 : 0.90))
-        .offset(x: dx)
-        .rotationEffect(.degrees(Double(dx / 24)))
-        .onTapGesture {
-            avHaptic(.light)
-            onSelectTab(t)
-        }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 18, coordinateSpace: .local)
-                .onChanged { val in
-                    guard abs(val.translation.width) > abs(val.translation.height) * 1.25 else { return }
-                    dragOffsets[t.id] = val.translation.width
-                }
-                .onEnded { val in
-                    guard let current = dragOffsets[t.id] else { return }
-                    if abs(current) > 105 || abs(val.predictedEndTranslation.width) > 260 {
-                        let dir: CGFloat = (current >= 0 ? 1 : -1)
-                        withAnimation(.easeOut(duration: 0.18)) { dragOffsets[t.id] = dir * 440 }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { closeCard(t) }
-                    } else {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { dragOffsets[t.id] = 0 }
-                    }
-                }
-        )
-    }
-
-    private func closeCard(_ t: AvTab) {
-        avHaptic(.light)
-        let saved: AvClosedTabSnapshot? = (!t.isStartPage && !t.urlString.isEmpty)
-            ? AvClosedTabSnapshot(title: t.title, url: t.urlString, isPrivate: t.isPrivate)
-            : nil
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-            dragOffsets.removeValue(forKey: t.id)
-            vm.close(t)
-        }
-        if let saved = saved {
-            undoWork?.cancel()
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { undoInfo = saved }
-            let w = DispatchWorkItem {
-                withAnimation(.easeOut(duration: 0.25)) { undoInfo = nil }
-            }
-            undoWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: w)
-        }
-    }
-}
 
 // MARK: - Address Bar Suggestions
 
