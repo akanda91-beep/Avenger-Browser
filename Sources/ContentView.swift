@@ -2997,10 +2997,17 @@ private struct AvTabSwitcher: View {
 enum AvSuggestionKind: Equatable {
     case historySearch
     case historyURL
+    case switchToTab
     case favorite
     case popularSite
     case webCompletion
     case directURL
+}
+
+enum AvPasteKind: Equatable {
+    case none
+    case url
+    case text
 }
 
 struct AvAddressSuggestion: Identifiable, Equatable {
@@ -3010,11 +3017,18 @@ struct AvAddressSuggestion: Identifiable, Equatable {
     let fillText: String
     let target: String
     let kind: AvSuggestionKind
+    var historyIDs: [UUID] = []
+    var tabID: UUID? = nil
+
+    var isDeletable: Bool {
+        kind == .historySearch || kind == .historyURL
+    }
 
     var icon: String {
         switch kind {
         case .historySearch: return "clock.arrow.circlepath"
         case .historyURL: return "clock"
+        case .switchToTab: return "arrow.right.square.fill"
         case .favorite: return "star.fill"
         case .popularSite: return "globe"
         case .webCompletion: return "magnifyingglass"
@@ -3025,9 +3039,10 @@ struct AvAddressSuggestion: Identifiable, Equatable {
     var iconColor: Color {
         switch kind {
         case .historySearch, .historyURL: return .cyan
+        case .switchToTab: return .mint
         case .favorite: return .yellow
-        case .popularSite: return .blue
-        case .webCompletion: return .white.opacity(0.75)
+        case .popularSite: return Color(red: 0.45, green: 0.78, blue: 1.0)
+        case .webCompletion: return .white.opacity(0.8)
         case .directURL: return .green
         }
     }
@@ -3035,6 +3050,7 @@ struct AvAddressSuggestion: Identifiable, Equatable {
     var badge: String? {
         switch kind {
         case .historySearch, .historyURL: return "History"
+        case .switchToTab: return "Switch Tab"
         case .favorite: return "Favorite"
         case .popularSite: return "Site"
         case .directURL: return "Open"
@@ -3043,10 +3059,101 @@ struct AvAddressSuggestion: Identifiable, Equatable {
     }
 }
 
+private struct AvSugHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct AvSuggestionRowPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+private struct AvTypingDots: View {
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3, id: \.self) { idx in
+                Circle()
+                    .fill(Color.cyan.opacity(0.88))
+                    .frame(width: 5, height: 5)
+                    .scaleEffect(pulse ? 1.0 : 0.45)
+                    .opacity(pulse ? 1.0 : 0.32)
+                    .animation(
+                        .easeInOut(duration: 0.52)
+                            .repeatForever(autoreverses: true)
+                            .delay(Double(idx) * 0.14),
+                        value: pulse
+                    )
+            }
+        }
+        .onAppear { pulse = true }
+    }
+}
+
+private func avHighlightMatch(_ text: String, query: String, tint: Color) -> AttributedString {
+    var attr = AttributedString(text)
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { return attr }
+
+    let lowerText = text.lowercased()
+    let lowerQ = q.lowercased()
+    var matchRange: Range<String.Index>?
+
+    if lowerText.hasPrefix(lowerQ) {
+        matchRange = text.range(of: q, options: [.anchored, .caseInsensitive])
+    } else {
+        var cursor = text.startIndex
+        while let r = text.range(of: q, options: .caseInsensitive, range: cursor..<text.endIndex) {
+            if r.lowerBound == text.startIndex {
+                matchRange = r
+                break
+            }
+            let prev = text[text.index(before: r.lowerBound)]
+            if !prev.isLetter && !prev.isNumber {
+                matchRange = r
+                break
+            }
+            cursor = r.upperBound
+        }
+        if matchRange == nil {
+            matchRange = text.range(of: q, options: .caseInsensitive)
+        }
+    }
+
+    if let mr = matchRange, let ar = Range(mr, in: attr) {
+        attr[ar].foregroundColor = tint
+        attr[ar].font = .system(size: 15, weight: .bold)
+    }
+    return attr
+}
+
 @MainActor
 final class AvSuggestionEngine: ObservableObject {
-    @Published var items: [AvAddressSuggestion] = []
+    @Published var localItems: [AvAddressSuggestion] = []
+    @Published var webItems: [AvAddressSuggestion] = []
+    @Published var recentSearches: [String] = []
+    @Published var topFavorites: [AvFavorite] = []
+    @Published var pasteKind: AvPasteKind = .none
+    @Published var isZeroState = false
+    @Published var isLoadingWeb = false
+    @Published var activeQuery = ""
+
     private var fetchTask: Task<Void, Never>?
+
+    var hasAnyContent: Bool {
+        if isZeroState {
+            return pasteKind != .none || !topFavorites.isEmpty || !recentSearches.isEmpty
+        }
+        return !localItems.isEmpty || !webItems.isEmpty || isLoadingWeb
+    }
 
     // Add or remove quick-match websites here anytime
     private static let popularSites: [(name: String, domain: String)] = [
@@ -3077,26 +3184,106 @@ final class AvSuggestionEngine: ObservableObject {
     func clear() {
         fetchTask?.cancel()
         fetchTask = nil
-        items = []
+        isLoadingWeb = false
+        isZeroState = false
+        activeQuery = ""
+        localItems = []
+        webItems = []
+        recentSearches = []
+        topFavorites = []
+        pasteKind = .none
     }
 
-    func update(query raw: String, history: [AvHistoryEntry], favorites: [AvFavorite]) {
+    func prepareZeroState(history: [AvHistoryEntry], favorites: [AvFavorite], isPrivate: Bool) {
+        fetchTask?.cancel()
+        fetchTask = nil
+        isLoadingWeb = false
+        activeQuery = ""
+
+        var searches: [String] = []
+        var seen = Set<String>()
+        for entry in history {
+            if let sq = Self.extractSearchQuery(from: entry.url) {
+                let key = sq.lowercased()
+                if seen.insert(key).inserted {
+                    searches.append(sq)
+                    if searches.count >= 6 { break }
+                }
+            }
+        }
+
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+            isZeroState = true
+            localItems = []
+            webItems = []
+            recentSearches = searches
+            topFavorites = Array(favorites.prefix(8))
+        }
+        refreshPasteState()
+    }
+
+    func refreshPasteState() {
+        let pb = UIPasteboard.general
+        pb.detectPatterns(for: [.probableWebURL]) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, self.isZeroState else { return }
+                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+                    self.pasteKind = .url
+                } else if pb.hasStrings {
+                    self.pasteKind = .text
+                } else {
+                    self.pasteKind = .none
+                }
+            }
+        }
+    }
+
+    func removeLocalItem(id: String) {
+        localItems.removeAll { $0.id == id }
+    }
+
+    func update(
+        query raw: String,
+        history: [AvHistoryEntry],
+        favorites: [AvFavorite],
+        openTabs: [AvTab],
+        activeTabID: UUID,
+        isPrivate: Bool
+    ) {
         fetchTask?.cancel()
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
-            items = []
+            prepareZeroState(history: history, favorites: favorites, isPrivate: isPrivate)
             return
         }
 
-        let local = buildLocal(query: query, history: history, favorites: favorites)
-        items = local.items
+        let built = buildLocal(
+            query: query,
+            history: history,
+            favorites: favorites,
+            openTabs: openTabs,
+            activeTabID: activeTabID
+        )
 
+        // Reverse so #1 best match (History) sits at the bottom right above the thumb
+        let bottomUpLocal = Array(built.items.reversed())
+        let seenLocal = built.seen
+        let histCount = built.historyCount
         let ql = query.lowercased()
-        let baseItems = local.items
-        var seenKeys = local.seen
-        let histCount = local.historyCount
 
-        // Debounced live search word completions (skipped when offline or cancelled)
+        // Update local rows immediately and keep them untouched when web results arrive
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            isZeroState = false
+            activeQuery = query
+            localItems = bottomUpLocal
+            // Keep existing web rows trimmed cleanly until the fresh response arrives
+            webItems = isPrivate ? [] : webItems.filter { $0.title.lowercased().hasPrefix(ql) }.prefix(2).map { $0 }
+            isLoadingWeb = !isPrivate
+        }
+
+        // Private tabs remain strictly local-only (no live keystrokes sent to Google)
+        guard !isPrivate else { return }
+
         fetchTask = Task {
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
@@ -3104,16 +3291,16 @@ final class AvSuggestionEngine: ObservableObject {
             let words = await Self.fetchWebCompletions(for: query)
             guard !Task.isCancelled else { return }
 
-            var combined = baseItems
-            let maxWeb = (histCount == 0) ? 5 : 3
-            var webAdded = 0
+            var seenKeys = seenLocal
+            var topDownWeb: [AvAddressSuggestion] = []
+            let maxWeb = (histCount == 0) ? 4 : 3
 
             for word in words {
-                if webAdded >= maxWeb { break }
+                if topDownWeb.count >= maxWeb { break }
                 let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
                 let key = "q:\(clean.lowercased())"
                 guard !clean.isEmpty, seenKeys.insert(key).inserted else { continue }
-                combined.append(
+                topDownWeb.append(
                     AvAddressSuggestion(
                         id: "web_\(clean.lowercased())",
                         title: clean,
@@ -3123,12 +3310,10 @@ final class AvSuggestionEngine: ObservableObject {
                         kind: .webCompletion
                     )
                 )
-                webAdded += 1
             }
 
-            // Fallback when offline and no local matches exist
-            if combined.isEmpty {
-                combined.append(
+            if topDownWeb.isEmpty && bottomUpLocal.isEmpty {
+                topDownWeb.append(
                     AvAddressSuggestion(
                         id: "fallback_\(ql)",
                         title: query,
@@ -3140,14 +3325,20 @@ final class AvSuggestionEngine: ObservableObject {
                 )
             }
 
-            self.items = combined
+            // Mutate ONLY webItems so pinned local rows never shift under your thumb
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                self.webItems = Array(topDownWeb.reversed())
+                self.isLoadingWeb = false
+            }
         }
     }
 
     private func buildLocal(
         query: String,
         history: [AvHistoryEntry],
-        favorites: [AvFavorite]
+        favorites: [AvFavorite],
+        openTabs: [AvTab],
+        activeTabID: UUID
     ) -> (items: [AvAddressSuggestion], historyCount: Int, seen: Set<String>) {
         let ql = query.lowercased()
         var out: [AvAddressSuggestion] = []
@@ -3160,52 +3351,80 @@ final class AvSuggestionEngine: ObservableObject {
             return true
         }
 
-        // 1. Search History (exact starting match first, then starting word match)
-        var histExact: [(AvAddressSuggestion, String)] = []
-        var histWord: [(AvAddressSuggestion, String)] = []
+        // 1. Search History (group duplicate URLs/queries so swipe-to-delete removes all copies)
+        var histGroups: [String: (item: AvAddressSuggestion, exact: Bool, order: Int)] = [:]
+        var nextOrder = 0
+
         for entry in history {
             if let sq = Self.extractSearchQuery(from: entry.url) {
                 let sql = sq.lowercased()
-                let item = AvAddressSuggestion(
-                    id: "hs_\(sql)",
-                    title: sq,
-                    subtitle: "Search history",
-                    fillText: sq,
-                    target: sq,
-                    kind: .historySearch
-                )
-                if sql.hasPrefix(ql) {
-                    histExact.append((item, "q:\(sql)"))
-                } else if Self.anyWordStarts(sql, with: ql) {
-                    histWord.append((item, "q:\(sql)"))
+                let isExact = sql.hasPrefix(ql)
+                guard isExact || Self.anyWordStarts(sql, with: ql) else { continue }
+                let key = "q:\(sql)"
+                if var existing = histGroups[key] {
+                    existing.item.historyIDs.append(entry.id)
+                    histGroups[key] = existing
+                } else {
+                    histGroups[key] = (
+                        item: AvAddressSuggestion(
+                            id: "hs_\(sql)",
+                            title: sq,
+                            subtitle: "Search history",
+                            fillText: sq,
+                            target: sq,
+                            kind: .historySearch,
+                            historyIDs: [entry.id]
+                        ),
+                        exact: isExact,
+                        order: nextOrder
+                    )
+                    nextOrder += 1
                 }
             } else {
                 let host = Self.cleanHost(from: entry.url)
                 let hl = host.lowercased()
                 let tl = entry.title.lowercased()
-                let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : entry.title
-                let item = AvAddressSuggestion(
-                    id: "hu_\(hl)",
-                    title: title,
-                    subtitle: host,
-                    fillText: host,
-                    target: entry.url,
-                    kind: .historyURL
-                )
-                if hl.hasPrefix(ql) || tl.hasPrefix(ql) {
-                    histExact.append((item, "h:\(hl)"))
-                } else if Self.anyWordStarts(tl, with: ql) {
-                    histWord.append((item, "h:\(hl)"))
+                let isExact = hl.hasPrefix(ql) || tl.hasPrefix(ql)
+                guard isExact || Self.anyWordStarts(tl, with: ql) else { continue }
+                let key = "h:\(hl)"
+                if var existing = histGroups[key] {
+                    existing.item.historyIDs.append(entry.id)
+                    histGroups[key] = existing
+                } else {
+                    let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : entry.title
+                    histGroups[key] = (
+                        item: AvAddressSuggestion(
+                            id: "hu_\(hl)",
+                            title: title,
+                            subtitle: host,
+                            fillText: host,
+                            target: entry.url,
+                            kind: .historyURL,
+                            historyIDs: [entry.id]
+                        ),
+                        exact: isExact,
+                        order: nextOrder
+                    )
+                    nextOrder += 1
                 }
             }
         }
-        var histAdded = 0
-        for (item, key) in (histExact + histWord) {
-            if histAdded >= 4 { break }
-            if add(item, key: key) { histAdded += 1 }
+
+        let sortedHist = histGroups.values.sorted { a, b in
+            if a.exact != b.exact { return a.exact }
+            return a.order < b.order
         }
 
-        // 2. Direct URL when user types something like "gemini.com"
+        var histAdded = 0
+        for g in sortedHist {
+            if histAdded >= 4 { break }
+            let key = g.item.kind == .historySearch
+                ? "q:\(g.item.title.lowercased())"
+                : "h:\(g.item.subtitle.lowercased())"
+            if add(g.item, key: key) { histAdded += 1 }
+        }
+
+        // 2. Direct URL when user types a domain (e.g. gemini.com)
         if !query.contains(" ") && query.contains(".") && !query.hasSuffix(".") {
             let full = (ql.hasPrefix("http://") || ql.hasPrefix("https://")) ? query : "https://\(query)"
             let host = Self.cleanHost(from: full)
@@ -3222,7 +3441,28 @@ final class AvSuggestionEngine: ObservableObject {
             )
         }
 
-        // 3. Matching Favorites & Popular Websites
+        // 3. Switch to already-open tab
+        var tabAdded = 0
+        for tab in openTabs where tabAdded < 2 && tab.id != activeTabID && !tab.isStartPage && !tab.urlString.isEmpty {
+            let host = Self.cleanHost(from: tab.urlString)
+            let hl = host.lowercased()
+            let tl = tab.title.lowercased()
+            if hl.hasPrefix(ql) || tl.hasPrefix(ql) || Self.anyWordStarts(tl, with: ql) {
+                let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : tab.title
+                let item = AvAddressSuggestion(
+                    id: "tab_\(tab.id.uuidString)",
+                    title: title,
+                    subtitle: host,
+                    fillText: host,
+                    target: tab.urlString,
+                    kind: .switchToTab,
+                    tabID: tab.id
+                )
+                if add(item, key: "h:\(hl)") { tabAdded += 1 }
+            }
+        }
+
+        // 4. Matching Favorites & Popular Websites
         var linkAdded = 0
         for fav in favorites where linkAdded < 3 {
             let host = Self.cleanHost(from: fav.url)
@@ -3240,6 +3480,7 @@ final class AvSuggestionEngine: ObservableObject {
                 if add(item, key: "h:\(hl)") { linkAdded += 1 }
             }
         }
+
         for site in Self.popularSites where linkAdded < 3 {
             let dl = site.domain.lowercased()
             let nl = site.name.lowercased()
@@ -3306,86 +3547,328 @@ final class AvSuggestionEngine: ObservableObject {
     }
 }
 
-private struct AvSuggestionsTray: View {
-    let items: [AvAddressSuggestion]
+private struct AvSuggestionRowView: View {
+    let item: AvAddressSuggestion
+    let query: String
     var onSelect: (AvAddressSuggestion) -> Void
     var onFill: (AvAddressSuggestion) -> Void
+    var onDelete: (AvAddressSuggestion) -> Void
+
+    @State private var dragX: CGFloat = 0
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+        ZStack(alignment: .trailing) {
+            if item.isDeletable && dragX < -6 {
+                HStack {
+                    Spacer()
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.trailing, 20)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.red.opacity(min(0.88, Double(abs(dragX)) / 90.0)))
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    guard abs(dragX) < 6 else { return }
+                    onSelect(item)
+                } label: {
                     HStack(spacing: 12) {
-                        Button { onSelect(item) } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: item.icon)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(item.iconColor)
-                                    .frame(width: 28, height: 28)
-                                    .background(Circle().fill(item.iconColor.opacity(0.16)))
+                        Image(systemName: item.icon)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(item.iconColor)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(item.iconColor.opacity(0.16)))
 
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 6) {
-                                        Text(item.title)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                        if let badge = item.badge {
-                                            Text(badge)
-                                                .font(.system(size: 10, weight: .bold))
-                                                .foregroundColor(item.iconColor)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(Capsule().fill(item.iconColor.opacity(0.18)))
-                                        }
-                                    }
-                                    Text(item.subtitle)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.white.opacity(0.62))
-                                        .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(
+                                    avHighlightMatch(
+                                        item.title,
+                                        query: query,
+                                        tint: item.kind == .webCompletion ? .white : item.iconColor
+                                    )
+                                )
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundColor(.white.opacity(0.86))
+                                .lineLimit(1)
+                                .contentTransition(.opacity)
+
+                                if let badge = item.badge {
+                                    Text(badge)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(item.iconColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(item.iconColor.opacity(0.18)))
                                 }
-                                Spacer(minLength: 4)
                             }
-                            .contentShape(Rectangle())
+                            Text(item.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.58))
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-
-                        // Arrow button fills text into the address bar so you can keep typing
-                        Button { onFill(item) } label: {
-                            Image(systemName: "arrow.up.left")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.65))
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.plain)
+                        Spacer(minLength: 4)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(AvSuggestionRowPressStyle())
 
-                    if idx < items.count - 1 {
-                        Divider()
-                            .background(.white.opacity(0.12))
-                            .padding(.leading, 52)
+                Button { onFill(item) } label: {
+                    Image(systemName: "arrow.up.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.68))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(AvSuggestionRowPressStyle())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(dragX < 0 ? 0.55 : 0.001))
+            .offset(x: dragX)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                    .onChanged { val in
+                        guard item.isDeletable,
+                              val.translation.width < 0,
+                              abs(val.translation.width) > abs(val.translation.height) * 1.4 else { return }
+                        dragX = max(-140, val.translation.width)
+                    }
+                    .onEnded { val in
+                        guard item.isDeletable, dragX < 0 else { return }
+                        if dragX < -72 || val.predictedEndTranslation.width < -160 {
+                            withAnimation(.easeOut(duration: 0.18)) { dragX = -420 }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                onDelete(item)
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { dragX = 0 }
+                        }
+                    }
+            )
+        }
+        .clipped()
+    }
+}
+
+private struct AvSuggestionsTray: View {
+    @ObservedObject var engine: AvSuggestionEngine
+    let isPrivate: Bool
+    var onSelect: (AvAddressSuggestion) -> Void
+    var onFill: (AvAddressSuggestion) -> Void
+    var onDeleteHistory: (AvAddressSuggestion) -> Void
+    var onOpenFavorite: (AvFavorite) -> Void
+    var onRecentSearch: (String) -> Void
+    var onPasteAction: () -> Void
+
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isPrivate || (!engine.isZeroState && engine.isLoadingWeb) {
+                HStack(spacing: 8) {
+                    if isPrivate {
+                        Label("Private • On-device only", systemImage: "hand.raised.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.purple.opacity(0.95))
+                    }
+                    Spacer()
+                    if !engine.isZeroState && engine.isLoadingWeb && !isPrivate {
+                        AvTypingDots()
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 9)
+                .padding(.bottom, 3)
             }
-            .padding(.vertical, 4)
+
+            if engine.isZeroState {
+                zeroStateContent
+            } else {
+                queryResultsContent
+            }
         }
-        .frame(maxHeight: 248)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(.ultraThinMaterial)
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Color.black.opacity(0.64))
+                        .fill(Color.black.opacity(0.68))
                 )
         )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(.white.opacity(0.22), lineWidth: 0.9)
+                .strokeBorder(
+                    (isPrivate ? Color.purple : Color.white).opacity(0.24),
+                    lineWidth: 0.9
+                )
         )
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
     }
+
+    private var zeroStateContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !engine.topFavorites.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Favorites")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.6))
+                        .padding(.horizontal, 14)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ForEach(engine.topFavorites) { fav in
+                                Button { onOpenFavorite(fav) } label: {
+                                    VStack(spacing: 5) {
+                                        AvFavTile(item: fav, size: 42)
+                                        Text(fav.title)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(.white.opacity(0.9))
+                                            .lineLimit(1)
+                                            .frame(width: 52)
+                                    }
+                                }
+                                .buttonStyle(AvSuggestionRowPressStyle())
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+            }
+
+            if !engine.recentSearches.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Recent Searches")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.6))
+                        .padding(.horizontal, 14)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(engine.recentSearches, id: \.self) { term in
+                                Button { onRecentSearch(term) } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(.cyan)
+                                        Text(term)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(.white.opacity(0.12)))
+                                }
+                                .buttonStyle(AvSuggestionRowPressStyle())
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+            }
+
+            if engine.pasteKind != .none {
+                Button { onPasteAction() } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: engine.pasteKind == .url ? "link" : "doc.on.clipboard.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.green)
+                        Text(engine.pasteKind == .url ? "Paste & Go" : "Paste & Search")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Capsule().fill(.white.opacity(0.11)))
+                }
+                .buttonStyle(AvSuggestionRowPressStyle())
+                .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var queryResultsContent: some View {
+        ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(Array(engine.webItems.enumerated()), id: \.element.id) { idx, item in
+                        AvSuggestionRowView(
+                            item: item,
+                            query: engine.activeQuery,
+                            onSelect: onSelect,
+                            onFill: onFill,
+                            onDelete: onDeleteHistory
+                        )
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: 6)).combined(with: .scale(scale: 0.98)),
+                                removal: .opacity.combined(with: .scale(scale: 0.98))
+                            )
+                        )
+                        if idx < engine.webItems.count - 1 {
+                            Divider().background(.white.opacity(0.11)).padding(.leading, 52)
+                        }
+                    }
+
+                    if !engine.webItems.isEmpty && !engine.localItems.isEmpty {
+                        Divider().background(.white.opacity(0.22)).padding(.horizontal, 12)
+                    }
+
+                    ForEach(Array(engine.localItems.enumerated()), id: \.element.id) { idx, item in
+                        AvSuggestionRowView(
+                            item: item,
+                            query: engine.activeQuery,
+                            onSelect: onSelect,
+                            onFill: onFill,
+                            onDelete: onDeleteHistory
+                        )
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: 6)).combined(with: .scale(scale: 0.98)),
+                                removal: .opacity.combined(with: .scale(scale: 0.98))
+                            )
+                        )
+                        if idx < engine.localItems.count - 1 {
+                            Divider().background(.white.opacity(0.11)).padding(.leading, 52)
+                        }
+                    }
+
+                    Color.clear.frame(height: 1).id("avSugBottom")
+                }
+                .padding(.vertical, 4)
+                .background(
+                    GeometryReader { g in
+                        Color.clear.preference(key: AvSugHeightKey.self, value: g.size.height)
+                    }
+                )
+            }
+            .frame(height: contentHeight > 0 ? min(296, contentHeight) : nil)
+            .clipped()
+            .onPreferenceChange(AvSugHeightKey.self) { h in
+                if h > 0 {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        contentHeight = h
+                    }
+                }
+            }
+            .onAppear {
+                proxy.scrollTo("avSugBottom", anchor: .bottom)
+            }
+            .onChange(of: engine.localItems.count) { _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("avSugBottom", anchor: .bottom)
+                }
+            }
+        }
+    }
+}
 }
 
 // MARK: - Main ContentView
@@ -3450,17 +3933,31 @@ struct ContentView: View {
             if !showTabs && !vm.activeTab.isInWebFullscreen {
                 VStack(spacing: 8) {
                     Spacer()
-                    if focused && !suggestions.items.isEmpty {
+                    if focused && suggestions.hasAnyContent {
                         AvSuggestionsTray(
-                            items: suggestions.items,
+                            engine: suggestions,
+                            isPrivate: vm.isPrivate,
                             onSelect: { item in pickSuggestion(item) },
                             onFill: { item in
-                                addr = item.fillText
-                                suggestions.update(query: item.fillText, history: vm.history, favorites: vm.favorites)
-                            }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.easeOut(duration: 0.16)) { addr = item.fillText }
+                                suggestions.update(
+                                    query: item.fillText,
+                                    history: vm.history,
+                                    favorites: vm.favorites,
+                                    openTabs: vm.currentTabs,
+                                    activeTabID: vm.activeTab.id,
+                                    isPrivate: vm.isPrivate
+                                )
+                            },
+                            onDeleteHistory: { item in deleteSuggestionHistory(item) },
+                            onOpenFavorite: { fav in openURL(fav.url) },
+                            onRecentSearch: { term in openURL(term) },
+                            onPasteAction: { handlePasteAction() }
                         )
                         .padding(.horizontal, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     }
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; addr = vm.activeTab.urlString; withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { focused = true } } label: {
@@ -3472,7 +3969,7 @@ struct ContentView: View {
                 }
                 .animation(.spring(response: 0.3, dampingFraction: 0.85), value: compactPill)
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: focused)
-                .animation(.spring(response: 0.24, dampingFraction: 0.88), value: suggestions.items)
+                .animation(.spring(response: 0.24, dampingFraction: 0.88), value: suggestions.hasAnyContent)
             }
             if showTabs {
                 AvTabSwitcher(
@@ -3516,7 +4013,13 @@ struct ContentView: View {
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
         .preferredColorScheme(.dark)
-        .onChange(of: focused) { isOn in if !isOn { suggestions.clear() } }
+        .onChange(of: focused) { isOn in
+            if isOn {
+                suggestions.prepareZeroState(history: vm.history, favorites: vm.favorites, isPrivate: vm.isPrivate)
+            } else {
+                suggestions.clear()
+            }
+        }
         .sheet(isPresented: $showSettings) { AvSettingsSheet(vm: vm) }
         .sheet(isPresented: $showAddFav) { AvAddFavSheet(title: vm.activeTab.isStartPage ? "" : vm.activeTab.title, url: vm.activeTab.isStartPage ? "" : vm.activeTab.urlString) { vm.addFav($0, $1) } }
         .sheet(isPresented: $showShare) { if let u = URL(string: vm.activeTab.urlString) { AvShareSheet(items: [u]) } }
@@ -3572,7 +4075,18 @@ struct ContentView: View {
                         isFocused: $focused,
                         onCommit: submit,
                         onTyping: { q in
-                            suggestions.update(query: q, history: vm.history, favorites: vm.favorites)
+                            if q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                suggestions.prepareZeroState(history: vm.history, favorites: vm.favorites, isPrivate: vm.isPrivate)
+                            } else {
+                                suggestions.update(
+                                    query: q,
+                                    history: vm.history,
+                                    favorites: vm.favorites,
+                                    openTabs: vm.currentTabs,
+                                    activeTabID: vm.activeTab.id,
+                                    isPrivate: vm.isPrivate
+                                )
+                            }
                         }
                     ).frame(height: 36)
                 } else if vm.activeTab.isStartPage {
@@ -3669,8 +4183,38 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         suggestions.clear()
         focused = false
+        if item.kind == .switchToTab,
+           let tid = item.tabID,
+           let targetTab = vm.currentTabs.first(where: { $0.id == tid }) {
+            vm.select(targetTab)
+            addr = targetTab.urlString
+            return
+        }
         addr = item.fillText
         vm.activeTab.loadInput(item.target)
+    }
+
+    private func deleteSuggestionHistory(_ item: AvAddressSuggestion) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let ids = Set(item.historyIDs)
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            vm.history.removeAll { ids.contains($0.id) }
+            suggestions.removeLocalItem(id: item.id)
+        }
+    }
+
+    private func handlePasteAction() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            suggestions.clear()
+            focused = false
+            return
+        }
+        suggestions.clear()
+        focused = false
+        addr = raw
+        vm.activeTab.loadInput(raw)
     }
 
     private func openTabSwitcher() {
