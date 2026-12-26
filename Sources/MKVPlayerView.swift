@@ -310,7 +310,7 @@ struct AvCinema: View {
                             .padding(5).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
                     }.padding(.bottom, visible && !locked ? 116 : 28).allowsHitTesting(false)
                 }
-                if model.hasError { Text("Unable to play this file").padding().background(.black.opacity(0.8)) }
+                if model.hasError { Text(FileManager.default.fileExists(atPath: url.path) ? "VLC could not decode this file. It may be incomplete or use an unsupported codec. Check the download or extract it first if it is an archive." : "This file is missing. Check Files or download it again.").multilineTextAlignment(.center).padding().background(.black.opacity(0.8)) }
                 else if model.isBuffering { ProgressView().tint(.white).allowsHitTesting(false) }
                 if locked {
                     VStack { HStack { Spacer(); Button { locked = false; reveal() } label: { Image(systemName: "lock.fill").padding() }.accessibilityLabel("Unlock") }; Spacer() }
