@@ -113,10 +113,12 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
 
     /// Returns `true` when completed via dynamic segmentation, or `false` if the server lacks range support / file is small.
     func download() async throws -> Bool {
+        try Task.checkCancellation()
         let existingLedger = loadLedger()
         let probeResult = try await probe(hasExistingLedger: existingLedger != nil)
         guard let probe = probeResult else { return false }
 
+        try Task.checkCancellation()
         let preparedLedger = try prepareWorkspace(existing: existingLedger, probe: probe)
         if preparedLedger.segments.allSatisfy(\.isComplete) {
             onMerging()
@@ -142,6 +144,13 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
                 let initialTotal = preparedLedger.totalSize
 
                 lock.lock()
+                // onCancel may run before the continuation is installed.
+                guard !didFinish, !Task.isCancelled else {
+                    lock.unlock()
+                    urlSession.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 self.ledger = preparedLedger
                 self.nextSegID = (preparedLedger.segments.map(\.id).max() ?? -1) + 1
                 self.lastReportBytes = initialWritten
@@ -175,13 +184,20 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
-        let (_, resp): (Data, URLResponse)
+        // Inspect headers only, even if the server ignores Range.
+        let probeSession = URLSession(configuration: .ephemeral)
+        defer { probeSession.invalidateAndCancel() }
+        let resp: URLResponse
         do {
-            (_, resp) = try await URLSession.shared.data(for: req)
+            let (bytes, response) = try await probeSession.bytes(for: req)
+            bytes.task.cancel()
+            resp = response
         } catch {
+            try Task.checkCancellation()
             if hasExistingLedger { throw error }
             return nil
         }
+        try Task.checkCancellation()
 
         guard let http = resp as? HTTPURLResponse else { return nil }
         if [401, 403, 410, 429, 503].contains(http.statusCode) {
@@ -212,7 +228,7 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
            old.totalSize == probe.totalSize,
            Self.validatorsMatch(old: old, newETag: probe.eTag, newLM: probe.lastModified) {
             var reconciled = old
-            reconciled.url = baseRequest.url?.absoluteString ?? old.url
+            reconciled.url = ""
             for i in reconciled.segments.indices {
                 let seg = reconciled.segments[i]
                 let f = segFileURL(seg.id)
@@ -225,7 +241,7 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         try? fm.removeItem(at: workDir)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
         return AvDynamicLedger(
-            url: baseRequest.url?.absoluteString ?? "",
+            url: "",
             totalSize: probe.totalSize,
             eTag: probe.eTag,
             lastModified: probe.lastModified,
@@ -589,8 +605,7 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         urlSession?.finishTasksAndInvalidate()
 
         onMerging()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
+        DispatchQueue.global(qos: .utility).async { [self] in
             do {
                 try self.mergeSegments(finalLedger)
                 try? FileManager.default.removeItem(at: self.workDir)
@@ -640,7 +655,6 @@ final class AvDynamicDownloader: NSObject, URLSessionDataDelegate {
         guard totalWritten == ledger.totalSize else {
             throw AvDynamicError.integrityMismatch("Merged size mismatch.")
         }
-        try? FileManager.default.removeItem(at: destinationURL)
         try FileManager.default.moveItem(at: tmpMerged, to: destinationURL)
     }
 

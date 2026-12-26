@@ -34,7 +34,7 @@ enum AvCategory: String, Codable, CaseIterable, Identifiable {
 }
 
 enum AvEngine: String, Codable { case video, background, wkDownload, localBlob }
-enum AvDLStatus: String, Codable { case downloading, paused, waitingForNetwork, merging, converting, completed, failed, cancelled }
+enum AvDLStatus: String, Codable { case queued, downloading, paused, waitingForNetwork, merging, converting, completed, failed, cancelled }
 
 struct AvFavorite: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -101,6 +101,15 @@ struct AvDownloadItem: Identifiable, Codable, Equatable {
     var createdAt = Date()
 }
 
+extension AvDownloadItem {
+    var managed: Bool { engine == .background || engine == .video }
+    var eta: String {
+        guard speedBytesPerSec >= 1, totalBytes > downloadedBytes else { return "" }
+        let seconds = min(31536000, Double(totalBytes - downloadedBytes) / speedBytesPerSec)
+        return " · " + avFmtDur(max(1, seconds)) + " left"
+    }
+}
+
 struct AvPendingDownload: Identifiable {
     let id = UUID()
     let url: URL
@@ -109,6 +118,7 @@ struct AvPendingDownload: Identifiable {
     let mimeType: String?
     let expectedBytes: Int64
     let category: AvCategory
+    let store: WKWebsiteDataStore
 }
 
 struct AvScreenshotResult: Identifiable {
@@ -524,9 +534,21 @@ private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
         var req = base; if sz > 0 { req.setValue("bytes=\(sz)-", forHTTPHeaderField: "Range") }
         let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 3600; cfg.waitsForConnectivity = false
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil); session = s
+        let transfer = s.dataTask(with: req)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { c in lock.lock(); cont = c; lock.unlock(); s.dataTask(with: req).resume() }
-        } onCancel: { s.invalidateAndCancel() }
+            try await withCheckedThrowingContinuation { c in
+                lock.lock()
+                guard !done, !Task.isCancelled else {
+                    lock.unlock()
+                    s.invalidateAndCancel()
+                    c.resume(throwing: CancellationError())
+                    return
+                }
+                cont = c
+                lock.unlock()
+                transfer.resume()
+            }
+        } onCancel: { transfer.cancel() }
     }
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive resp: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let h = resp as? HTTPURLResponse else { completionHandler(.allow); return }
@@ -567,7 +589,104 @@ private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
 }
 
 final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate, WKDownloadDelegate {
-    @Published var items: [AvDownloadItem] = [] { didSet { save() } }
+    @Published var items: [AvDownloadItem] = [] {
+        didSet {
+            if oldValue.map({ $0.status }) != items.map({ $0.status }) {
+                save()
+                scheduleQueue()
+            } else if Date().timeIntervalSince(lastSave) > 2 { save() }
+        }
+    }
+    private var lastSave = Date.distantPast
+    private var scheduled = false
+    private var onWiFi = false
+    private var pathReady = false
+    @Published var limit = max(1, min(6, UserDefaults.standard.object(forKey: "transfer.limit") as? Int ?? 3)) {
+        didSet { UserDefaults.standard.set(limit, forKey: "transfer.limit"); scheduleQueue() }
+    }
+    @Published var wifiOnly = UserDefaults.standard.bool(forKey: "transfer.wifi") {
+        didSet {
+            UserDefaults.standard.set(wifiOnly, forKey: "transfer.wifi")
+            if wifiOnly {
+                for item in items where item.managed && item.status == .downloading {
+                    pause(item.id)
+                    resume(item.id)
+                }
+            }
+            scheduleQueue()
+        }
+    }
+    private var connectionBudget: Int {
+        let path = monitor.currentPath
+        return path.isConstrained ? 2 : (path.isExpensive ? 3 : 6)
+    }
+    private func scheduleQueue() {
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.scheduled = false
+            self.drainQueue()
+        }
+    }
+    private func drainQueue() {
+        guard pathReady, isOnline, !wifiOnly || onWiFi else { return }
+        let running = items.filter { $0.managed && [.downloading, .merging, .converting].contains($0.status) }.count
+        let queue = items.reversed().filter { $0.status == .queued && videoTasks[$0.id] == nil }
+        for item in queue.prefix(max(0, limit - running)) { launch(item.id) }
+    }
+    func prioritize(_ id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.status == .queued }) else { return }
+        var updated = items
+        let first = updated.remove(at: index)
+        updated.append(first)
+        items = updated
+        save()
+        scheduleQueue()
+    }
+    func reservedName(_ name: String, excluding: UUID? = nil) -> String {
+        let taken = Set(items.filter { $0.id != excluding }.map { $0.localFileName.lowercased() })
+        let base = AvFile.uniqueURL(in: dlDir, filename: name)
+        var url = base
+        var n = 1
+        while taken.contains(url.lastPathComponent.lowercased()) || FileManager.default.fileExists(atPath: url.path) {
+            let suffix = base.pathExtension.isEmpty ? "" : "." + base.pathExtension
+            url = dlDir.appendingPathComponent(base.deletingPathExtension().lastPathComponent + " (\(n))" + suffix)
+            n += 1
+        }
+        return url.lastPathComponent
+    }
+    // Called synchronously on the main queue. moveItem fails if another writer won the name.
+    private func publish(_ file: URL, item: AvDownloadItem) throws {
+        guard let i = items.firstIndex(where: { $0.id == item.id }),
+              [.downloading, .merging, .converting].contains(items[i].status) else { throw CancellationError() }
+        var name = item.localFileName
+        if item.engine == .video && !file.pathExtension.isEmpty {
+            name = (name as NSString).deletingPathExtension + "." + file.pathExtension
+        }
+        let dest = dlDir.appendingPathComponent(reservedName(name, excluding: item.id))
+        try FileManager.default.moveItem(at: file, to: dest)
+        var updated = items[i]
+        updated.localFileName = dest.lastPathComponent
+        if item.engine != .video { updated.title = dest.lastPathComponent }
+        let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        updated.downloadedBytes = Int64(size)
+        updated.totalBytes = Int64(size)
+        updated.progress = 1
+        updated.speedBytesPerSec = 0
+        updated.statusNote = nil
+        updated.errorMessage = nil
+        updated.status = .completed
+        if privateStores[item.id] != nil {
+            updated.sourceURL = ""
+            updated.refererURL = ""
+            privateStores[item.id] = nil
+            privateResume[item.id] = nil
+        }
+        items[i] = updated
+        promptSaveItem = updated
+    }
+
     @Published var promptSaveItem: AvDownloadItem?
     @Published var isOnline = true
 
@@ -592,6 +711,30 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private let mQueue = DispatchQueue(label: "av.net")
     private var primaryUA = AvScripts.desktopUA
     weak var activeWebView: WKWebView?
+    // Retain only the originating private store while its transfer is resumable.
+    private var privateStores: [UUID: WKWebsiteDataStore] = [:]
+    private var privateResume: [UUID: Data] = [:]
+    private var stopping = Set<UUID>()
+    private var resumeAfterStop = Set<UUID>()
+    private var discardAfterStop = Set<UUID>()
+    private func stopped(_ id: UUID, resumeData: Data? = nil) {
+        guard stopping.remove(id) != nil else { return }
+        if discardAfterStop.remove(id) != nil { clean(id) }
+        else if let resumeData { keepResume(resumeData, id: id) }
+        if resumeAfterStop.remove(id) != nil { resume(id) }
+        scheduleQueue()
+    }
+    private func isolatedData(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        return try await session.data(for: request)
+    }
+    private func rememberOrigin(_ store: WKWebsiteDataStore, id: UUID) {
+        if !store.isPersistent { privateStores[id] = store }
+    }
+    private func sourceStore(_ id: UUID) -> WKWebsiteDataStore {
+        privateStores[id] ?? .default()
+    }
 
     var dlDir: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("AvengerDownloads", isDirectory: true)
@@ -603,6 +746,9 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         if !FileManager.default.fileExists(atPath: d.path) { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
         return d
     }
+    var videoPlaylist: [URL] {
+        items.filter { $0.category == .video && $0.status == .completed }.map { fileURL(for: $0) }
+    }
     var activeCount: Int { items.filter { [.downloading,.merging,.converting,.waitingForNetwork].contains($0.status) }.count }
 
     override init() {
@@ -611,7 +757,16 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             let on = (p.status == .satisfied)
             DispatchQueue.main.async {
                 guard let s = self else { return }
+                s.pathReady = true
+                s.onWiFi = p.usesInterfaceType(.wifi)
                 let wasOff = !s.isOnline; s.isOnline = on
+                if s.wifiOnly && !s.onWiFi {
+                    for item in s.items where item.managed && item.status == .downloading {
+                        s.pause(item.id)
+                        s.resume(item.id)
+                    }
+                }
+                s.scheduleQueue()
                 if on && (wasOff || s.items.contains(where: { $0.status == .waitingForNetwork })) {
                     s.items.filter { $0.status == .waitingForNetwork }.forEach { s.resume($0.id) }
                 }
@@ -637,24 +792,27 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
 
     // Generic file download (IDM Dynamic first, background URLSession fallback)
-    func startGeneric(url: URL, referer: String, filename: String, mime: String?, expectedBytes: Int64, category: AvCategory) {
-        let dest = AvFile.uniqueURL(in: dlDir, filename: filename)
+    func startGeneric(url: URL, referer: String, filename: String, mime: String?, expectedBytes: Int64, category: AvCategory, store: WKWebsiteDataStore) {
+        let dest = dlDir.appendingPathComponent(reservedName(filename))
         let ext = dest.pathExtension.isEmpty ? category.rawValue : dest.pathExtension.uppercased()
-        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
+        let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: ext, sourceURL: url.absoluteString, refererURL: referer, format: ext, localFileName: dest.lastPathComponent, category: category, engine: .background, status: .queued, progress: 0, downloadedBytes: 0, totalBytes: max(0, expectedBytes), speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
+        rememberOrigin(store, id: item.id)
         items.insert(item, at: 0)
-        launchGenericFast(item)
+        scheduleQueue()
     }
 
     private func launchGenericFast(_ item: AvDownloadItem) {
         let id = item.id
         guard videoTasks[id] == nil else { return }
         guard let u = URL(string: item.sourceURL) else { launchBG(item, resumeData: nil); return }
-        let dst = dlDir.appendingPathComponent(item.localFileName)
+        let store = sourceStore(id)
+        let dst = partDir.appendingPathComponent(UUID().uuidString + ".staged")
         videoTasks[id] = Task { [weak self] in
             guard let self = self else { return }
-            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], isVideo: false)
+            defer { try? FileManager.default.removeItem(at: dst) }
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
             let dyn = AvDynamicDownloader(
-                request: req, destinationURL: dst, partDir: self.partDir, id: id, maxConnections: 6, validateMedia: false,
+                request: req, destinationURL: dst, partDir: self.partDir, id: id, maxConnections: self.connectionBudget, validateMedia: false,
                 onProgress: { [weak self] w, e, spd, workers in
                     DispatchQueue.main.async {
                         guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
@@ -666,24 +824,20 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 onMerging: { [weak self] in
                     DispatchQueue.main.async {
                         guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        guard s.items[i].status == .downloading else { return }
                         s.items[i].status = .merging; s.items[i].progress = 0.99; s.items[i].statusNote = "Combining chunks..."
                     }
                 }
             )
             do {
                 if try await dyn.download() {
-                    let sz = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int64) ?? 0
-                    await MainActor.run {
-                        if let i = self.items.firstIndex(where: { $0.id == id }) {
-                            self.items[i].status = .completed; self.items[i].progress = 1
-                            self.items[i].statusNote = nil; self.items[i].errorMessage = nil; self.items[i].speedBytesPerSec = 0
-                            if sz > 0 { self.items[i].downloadedBytes = sz; self.items[i].totalBytes = sz }
-                            self.promptSaveItem = self.items[i]
-                        }
-                        self.videoTasks.removeValue(forKey: id)
+                    try await MainActor.run {
+                        try Task.checkCancellation()
+                        try self.publish(dst, item: item)
+                        self.videoTasks[id] = nil
                     }
                 } else {
-                    await MainActor.run { self.videoTasks.removeValue(forKey: id); self.launchBG(item, resumeData: nil) }
+                    await MainActor.run { self.videoTasks.removeValue(forKey: id); if !Task.isCancelled { self.launchBG(item, resumeData: nil) } }
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -693,6 +847,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             } catch {
                 await MainActor.run {
                     self.videoTasks.removeValue(forKey: id)
+                    guard !Task.isCancelled else { return }
                     if let i = self.items.firstIndex(where: { $0.id == id }) {
                         self.items[i].speedBytesPerSec = 0
                         self.items[i].status = avIsNetErr(error) ? .waitingForNetwork : .paused
@@ -706,14 +861,43 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
 
     private func launchBG(_ item: AvDownloadItem, resumeData: Data?) {
         let id = item.id
+        let store = sourceStore(id)
+        if privateStores[id] != nil {
+            // Never put a private URL, cookie header or resume payload into a background session.
+            guard let url = URL(string: item.sourceURL) else { return }
+            videoTasks[id] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.videoTasks[id] = nil; self.scheduleQueue() }
+                let session = URLSession(configuration: .ephemeral)
+                defer { session.invalidateAndCancel() }
+                do {
+                    let request = await self.buildReq(url, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
+                    try Task.checkCancellation()
+                    let (file, response) = try await session.download(for: request)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    try Task.checkCancellation()
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    try self.publish(file, item: item)
+                } catch {
+                    guard !Task.isCancelled, let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+                    self.items[i].status = avIsNetErr(error) ? .waitingForNetwork : .failed
+                    self.items[i].errorMessage = error.localizedDescription
+                }
+            }
+            return
+        }
         if let rd = resumeData {
             let t = bgSession.downloadTask(withResumeData: rd)
             mapLock.lock(); bgMap[t.taskIdentifier] = id; bgTasks[id] = t; mapLock.unlock(); t.resume(); return
         }
         guard let u = URL(string: item.sourceURL) else { return }
-        Task {
-            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], isVideo: false)
+        videoTasks[id] = Task { @MainActor in
+            defer { self.videoTasks[id] = nil }
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
             await MainActor.run {
+                guard !Task.isCancelled, self.items.contains(where: { $0.id == id && $0.status == .downloading }) else { return }
                 let t = self.bgSession.downloadTask(with: req)
                 self.mapLock.lock(); self.bgMap[t.taskIdentifier] = id; self.bgTasks[id] = t; self.mapLock.unlock(); t.resume()
             }
@@ -740,16 +924,27 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) {
         mapLock.lock(); let id = bgMap[downloadTask.taskIdentifier]; mapLock.unlock()
         guard let id = id else { return }
-        let tmp = partDir.appendingPathComponent("fin_\(id.uuidString).tmp"); try? FileManager.default.removeItem(at: tmp)
+        let tmp = partDir.appendingPathComponent("fin_\(id.uuidString)_\(downloadTask.taskIdentifier).tmp"); try? FileManager.default.removeItem(at: tmp)
         do { try FileManager.default.moveItem(at: loc, to: tmp) } catch {
             DispatchQueue.main.async { if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i].status = .failed; self.items[i].errorMessage = error.localizedDescription } }; return
         }
         let resp = downloadTask.response
         DispatchQueue.main.async {
-            self.mapLock.lock(); self.bgMap.removeValue(forKey: downloadTask.taskIdentifier); self.bgSpeed.removeValue(forKey: downloadTask.taskIdentifier); self.bgTasks.removeValue(forKey: id); self.mapLock.unlock()
+            self.mapLock.lock()
+            let current = self.bgMap.removeValue(forKey: downloadTask.taskIdentifier) == id
+            self.bgSpeed.removeValue(forKey: downloadTask.taskIdentifier)
+            if current { self.bgTasks.removeValue(forKey: id) }
+            self.mapLock.unlock()
+            guard current else { try? FileManager.default.removeItem(at: tmp); return }
             try? FileManager.default.removeItem(at: self.resumeURL(id))
             guard let i = self.items.firstIndex(where: { $0.id == id }) else { try? FileManager.default.removeItem(at: tmp); return }
-            let dest = AvFile.uniqueURL(in: self.dlDir, filename: AvFile.resolveFilename(response: resp, url: resp?.url, fallback: self.items[i].localFileName))
+            if let response = resp as? HTTPURLResponse, !(200...299).contains(response.statusCode) {
+                try? FileManager.default.removeItem(at: tmp)
+                self.items[i].status = .failed
+                self.items[i].errorMessage = "HTTP " + String(response.statusCode)
+                return
+            }
+            let dest = self.dlDir.appendingPathComponent(self.reservedName(self.items[i].localFileName, excluding: id))
             do {
                 try FileManager.default.moveItem(at: tmp, to: dest)
                 let sz = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
@@ -777,10 +972,11 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
 
     // Native WKDownloadDelegate with live byte-size & speed tracking + disk-size polling fallback
-    func attachWKDownload(_ dl: WKDownload, referer: String) {
+    func attachWKDownload(_ dl: WKDownload, referer: String, store: WKWebsiteDataStore) {
         dl.delegate = self
         let objID = ObjectIdentifier(dl)
         let item = AvDownloadItem(title: "Starting download...", qualityLabel: "File", sourceURL: dl.originalRequest?.url?.absoluteString ?? "", refererURL: referer, format: "FILE", localFileName: "dl_\(Int(Date().timeIntervalSince1970))", category: .software, engine: .wkDownload, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
+        rememberOrigin(store, id: item.id)
         items.insert(item, at: 0)
         wkStats[objID] = (Date(), 0, 0)
         let o1 = dl.progress.observe(\.completedUnitCount, options: [.new]) { [weak self, weak dl] _, _ in
@@ -843,10 +1039,12 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
 
     func download(_ dl: WKDownload, decideDestinationUsing resp: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let objID = ObjectIdentifier(dl)
-        let dest = AvFile.uniqueURL(in: dlDir, filename: AvFile.resolveFilename(response: resp, url: resp.url, fallback: suggestedFilename))
-        let cat = AvFile.category(filename: dest.lastPathComponent, mime: resp.mimeType)
+        let proposed = AvFile.resolveFilename(response: resp, url: resp.url, fallback: suggestedFilename)
         let expLen = resp.expectedContentLength
         DispatchQueue.main.async {
+            guard self.wkDLs[objID] != nil else { completionHandler(nil); return }
+            let dest = self.dlDir.appendingPathComponent(self.reservedName(proposed))
+            let cat = AvFile.category(filename: dest.lastPathComponent, mime: resp.mimeType)
             self.wkDest[objID] = dest
             if expLen > 0 { self.wkExpected[objID] = expLen }
             if let e = self.wkDLs[objID], let i = self.items.firstIndex(where: { $0.id == e.1 }) {
@@ -867,6 +1065,12 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         DispatchQueue.main.async {
             guard let id = self.cleanupWK(ObjectIdentifier(dl)), let i = self.items.firstIndex(where: { $0.id == id }) else { return }
             let sz = (try? FileManager.default.attributesOfItem(atPath: self.fileURL(for: self.items[i]).path)[.size] as? Int64) ?? 0
+            if self.privateStores[id] != nil {
+                self.items[i].sourceURL = ""
+                self.items[i].refererURL = ""
+                self.privateStores[id] = nil
+                self.privateResume[id] = nil
+            }
             self.items[i].status = .completed; self.items[i].progress = 1; self.items[i].speedBytesPerSec = 0; self.items[i].statusNote = nil
             if sz > 0 { self.items[i].downloadedBytes = sz; self.items[i].totalBytes = sz }
             try? FileManager.default.removeItem(at: self.resumeURL(id)); self.promptSaveItem = self.items[i]
@@ -876,7 +1080,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     func download(_ dl: WKDownload, didFailWithError err: Error, resumeData: Data?) {
         DispatchQueue.main.async {
             guard let id = self.cleanupWK(ObjectIdentifier(dl)) else { return }
-            if let rd = resumeData { try? rd.write(to: self.resumeURL(id)) }
+            if let rd = resumeData { self.keepResume(rd, id: id) }
             guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
             self.items[i].speedBytesPerSec = 0; self.items[i].status = avIsNetErr(err) ? .waitingForNetwork : .paused
             self.items[i].statusNote = avIsNetErr(err) ? "Connection lost — auto-resumes" : "Interrupted — tap Resume"
@@ -892,16 +1096,16 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let mime = meta.dropFirst(5).split(separator: ";").first.map(String.init)
         guard let data = meta.contains(";base64") ? Data(base64Encoded: payload, options: .ignoreUnknownCharacters) : payload.removingPercentEncoding.flatMap({ $0.data(using: .utf8) }) else { return }
         let file = (name as NSString).pathExtension.isEmpty ? "\(name).\(AvFile.mimeExt(mime) ?? "bin")" : name
-        let dest = AvFile.uniqueURL(in: dlDir, filename: file)
-        if (try? data.write(to: dest)) != nil {
+        let dest = dlDir.appendingPathComponent(reservedName(file))
+        if (try? data.write(to: dest, options: .withoutOverwriting)) != nil {
             let item = AvDownloadItem(title: dest.lastPathComponent, qualityLabel: dest.pathExtension.uppercased(), sourceURL: "", refererURL: "", format: dest.pathExtension.uppercased(), localFileName: dest.lastPathComponent, category: AvFile.category(filename: dest.lastPathComponent, mime: mime), engine: .localBlob, status: .completed, progress: 1, downloadedBytes: Int64(data.count), totalBytes: Int64(data.count), speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
             items.insert(item, at: 0); promptSaveItem = item
         }
     }
     func beginBlob(id: String, name: String, mime: String) {
         let file = (name as NSString).pathExtension.isEmpty ? "\(name).\(AvFile.mimeExt(mime) ?? "bin")" : name
-        let dest = AvFile.uniqueURL(in: dlDir, filename: file)
-        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let dest = dlDir.appendingPathComponent(reservedName(file))
+        guard blobs[id] == nil, (try? Data().write(to: dest, options: .withoutOverwriting)) != nil else { return }
         if let fh = try? FileHandle(forWritingTo: dest) { blobs[id] = (dest, fh, mime, dest.lastPathComponent) }
     }
     func appendBlob(id: String, b64: String) {
@@ -913,14 +1117,16 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let item = AvDownloadItem(title: e.3, qualityLabel: e.0.pathExtension.uppercased(), sourceURL: "", refererURL: "", format: e.0.pathExtension.uppercased(), localFileName: e.3, category: AvFile.category(filename: e.3, mime: e.2), engine: .localBlob, status: .completed, progress: 1, downloadedBytes: sz, totalBytes: sz, speedBytesPerSec: 0, statusNote: nil, errorMessage: nil, targetCompressHeight: nil)
         items.insert(item, at: 0); promptSaveItem = item
     }
-    func saveRemoteImageToPhotos(url: URL, referer: String, done: @escaping (Bool, String) -> Void) {
+    func saveRemoteImageToPhotos(url: URL, referer: String, store: WKWebsiteDataStore, done: @escaping (Bool, String) -> Void) {
         Task {
-            let req = await buildReq(url, ref: referer, prof: AvBypass.all(primaryUA)[0], isVideo: false)
-            guard let (data, resp) = try? await URLSession.shared.data(for: req), !data.isEmpty else {
+            let req = await buildReq(url, ref: referer, prof: AvBypass.all(primaryUA)[0], store: store, isVideo: false)
+            guard let (data, resp) = try? await isolatedData(req), !data.isEmpty else {
                 await MainActor.run { done(false, "Image download failed") }; return
             }
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(AvFile.resolveFilename(response: resp, url: url, fallback: "photo.jpg"))
-            try? data.write(to: tmp)
+            let filename = AvFile.resolveFilename(response: resp, url: url, fallback: "photo.jpg")
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "-" + filename)
+            do { try data.write(to: tmp, options: .withoutOverwriting) }
+            catch { await MainActor.run { done(false, "Could not save image") }; return }
             AvPhotoSaver.save(fileURL: tmp, fallback: UIImage(data: data)) { ok, msg in try? FileManager.default.removeItem(at: tmp); done(ok, msg) }
         }
     }
@@ -934,6 +1140,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
     func resolveOptions(from detected: [AvDetectedVideo], activeSrc: String, activeDur: Double, activeH: Int, webView: WKWebView) async -> (main: [AvDetectedVideo], others: [AvDetectedVideo]) {
         var res: [AvDetectedVideo] = [], seen = Set<String>()
+        let store = await MainActor.run { webView.configuration.websiteDataStore }
         primaryUA = await MainActor.run { webView.customUserAgent ?? AvScripts.desktopUA }
         for item in detected {
             var e = item; e.sourceGroup = item.url
@@ -941,7 +1148,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 e.isActiveMatch = true; if e.durationSeconds <= 0 && activeDur > 0 { e.durationSeconds = activeDur }
             }
             if item.format == "HLS", let u = URL(string: item.url) {
-                let vars = await parseHLS(u, base: e)
+                let vars = await parseHLS(u, base: e, store: store)
                 if !vars.isEmpty { vars.forEach { if seen.insert($0.url).inserted { res.append($0) } }; continue }
             }
             if seen.insert(e.url).inserted { res.append(e) }
@@ -977,8 +1184,8 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         main.sort { $0.isOriginal != $1.isOriginal ? $0.isOriginal : $0.sortScore > $1.sortScore }
         return (main, other)
     }
-    private func parseHLS(_ master: URL, base: AvDetectedVideo) async -> [AvDetectedVideo] {
-        guard let (d, _) = try? await fetchBypass(master, ref: base.referer), let txt = String(data: d, encoding: .utf8), txt.contains("#EXTM3U") else { return [] }
+    private func parseHLS(_ master: URL, base: AvDetectedVideo, store: WKWebsiteDataStore) async -> [AvDetectedVideo] {
+        guard let (d, _) = try? await fetchBypass(master, ref: base.referer, store: store), let txt = String(data: d, encoding: .utf8), txt.contains("#EXTM3U") else { return [] }
         if !txt.contains("#EXT-X-STREAM-INF") {
             var s = base; let du = hlsDur(txt); if du > 0 { s.durationSeconds = du }; s.sourceGroup = master.absoluteString; return [s]
         }
@@ -994,7 +1201,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 pend = nil
             }
         }
-        if !out.isEmpty, out[0].durationSeconds <= 0, let vu = URL(string: out[0].url), let (vd, _) = try? await fetchBypass(vu, ref: base.referer), let vt = String(data: vd, encoding: .utf8) {
+        if !out.isEmpty, out[0].durationSeconds <= 0, let vu = URL(string: out[0].url), let (vd, _) = try? await fetchBypass(vu, ref: base.referer, store: store), let vt = String(data: vd, encoding: .utf8) {
             let du = hlsDur(vt); if du > 0 { for i in out.indices { out[i].durationSeconds = du } }
         }
         return out
@@ -1006,54 +1213,101 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let ext = opt.format == "WEBM" ? "webm" : (opt.format == "MKV" ? "mkv" : "mp4")
         let suf = opt.targetCompressHeight.map { "_\($0)p" } ?? ""
         let name = "\(AvFile.sanitize(String(opt.title.prefix(40))))\(suf)_\(Int(Date().timeIntervalSince1970)).\(ext)"
-        let item = AvDownloadItem(title: opt.title.isEmpty ? "Video" : opt.title, qualityLabel: opt.targetCompressHeight != nil ? "\(opt.qualityLabel) (Compressed)" : opt.qualityLabel, sourceURL: opt.url, refererURL: opt.referer, format: opt.format, localFileName: name, category: .video, engine: .video, status: .downloading, progress: 0, downloadedBytes: 0, totalBytes: opt.estimatedBytes ?? 0, speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: opt.targetCompressHeight)
-        items.insert(item, at: 0); launchVideo(item.id)
+        let item = AvDownloadItem(title: opt.title.isEmpty ? "Video" : opt.title, qualityLabel: opt.targetCompressHeight != nil ? "\(opt.qualityLabel) (Compressed)" : opt.qualityLabel, sourceURL: opt.url, refererURL: opt.referer, format: opt.format, localFileName: reservedName(name), category: .video, engine: .video, status: .queued, progress: 0, downloadedBytes: 0, totalBytes: opt.estimatedBytes ?? 0, speedBytesPerSec: 0, statusNote: "Connecting...", errorMessage: nil, targetCompressHeight: opt.targetCompressHeight)
+        rememberOrigin(webView.configuration.websiteDataStore, id: item.id)
+        items.insert(item, at: 0); scheduleQueue()
+    }
+
+    private func keepResume(_ data: Data, id: UUID) {
+        guard items.contains(where: { $0.id == id && $0.status != .cancelled }) else { return }
+        if privateStores[id] != nil { privateResume[id] = data }
+        else { try? data.write(to: resumeURL(id), options: .atomic) }
     }
 
     private func stopActiveTasks(for id: UUID, saveResume: Bool) {
-        videoTasks[id]?.cancel()
-        videoTasks.removeValue(forKey: id)
+        resumeAfterStop.remove(id)
+        if !saveResume { discardAfterStop.insert(id) }
+        guard stopping.insert(id).inserted else { return }
+        if let task = videoTasks[id] {
+            task.cancel()
+            Task { @MainActor [weak self] in
+                await task.value
+                self?.stopped(id)
+            }
+            return
+        }
         mapLock.lock()
         let bgTask = bgTasks.removeValue(forKey: id)
-        mapLock.unlock()
-        if saveResume {
-            bgTask?.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
-        } else {
-            bgTask?.cancel()
+        if let bgTask {
+            bgMap.removeValue(forKey: bgTask.taskIdentifier)
+            bgSpeed.removeValue(forKey: bgTask.taskIdentifier)
         }
-        if let kv = wkDLs.first(where: { $0.value.1 == id }) {
-            if saveResume {
-                kv.value.0.cancel { [weak self] d in if let d = d, let s = self { try? d.write(to: s.resumeURL(id)) } }
-            } else {
-                kv.value.0.cancel { _ in }
+        mapLock.unlock()
+        if let bgTask {
+            bgTask.cancel { [weak self] data in
+                DispatchQueue.main.async { self?.stopped(id, resumeData: data) }
             }
+        } else if let kv = wkDLs.first(where: { $0.value.1 == id }) {
             _ = cleanupWK(kv.key)
+            kv.value.0.cancel { [weak self] data in
+                DispatchQueue.main.async { self?.stopped(id, resumeData: data) }
+            }
+        } else {
+            stopped(id)
         }
     }
 
     func pause(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        if [.downloading, .merging, .converting, .waitingForNetwork].contains(items[i].status) {
+        if [.queued, .downloading, .merging, .converting, .waitingForNetwork].contains(items[i].status) {
             items[i].status = .paused; items[i].speedBytesPerSec = 0; items[i].statusNote = "Paused — tap Resume"
         }
         stopActiveTasks(for: id, saveResume: true)
     }
 
     func resume(_ id: UUID) {
+        guard let i = items.firstIndex(where: { $0.id == id }),
+              [.paused, .waitingForNetwork, .cancelled, .failed].contains(items[i].status) else { return }
+        if stopping.contains(id) { resumeAfterStop.insert(id); return }
+        if items[i].managed {
+            items[i].speedBytesPerSec = 0
+            items[i].statusNote = nil
+            items[i].status = .queued
+            scheduleQueue()
+        } else if items[i].engine == .wkDownload { launch(id) }
+    }
+
+    private func launch(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         let item = items[i]
-        items[i].status = .downloading; items[i].errorMessage = nil; items[i].statusNote = "Resuming..."
+        items[i].status = .downloading; items[i].errorMessage = nil; items[i].statusNote = item.downloadedBytes > 0 ? "Resuming..." : "Connecting..."
         if item.engine == .video {
             guard videoTasks[id] == nil else { return }
             launchVideo(id)
         } else if item.engine == .background {
             if AvDynamicDownloader.hasLedger(in: partDir, id: id) { launchGenericFast(item) }
-            else if let rd = try? Data(contentsOf: resumeURL(id)) { launchBG(item, resumeData: rd) }
+            else if privateStores[id] == nil, !wifiOnly, let rd = try? Data(contentsOf: resumeURL(id)) { launchBG(item, resumeData: rd) }
             else { launchGenericFast(item) }
         } else if item.engine == .wkDownload {
-            if let rd = try? Data(contentsOf: resumeURL(id)), let wv = activeWebView {
+            let store = sourceStore(id)
+            let data = store.isPersistent ? (try? Data(contentsOf: resumeURL(id))) : privateResume[id]
+            if let rd = data {
+                guard let wv = activeWebView, wv.configuration.websiteDataStore === store else {
+                    items[i].status = .paused
+                    items[i].statusNote = "Resume from the original browsing session."
+                    return
+                }
                 wv.resumeDownload(fromResumeData: rd) { [weak self] dl in
-                    DispatchQueue.main.async { self?.items.removeAll { $0.id == id }; self?.attachWKDownload(dl, referer: item.refererURL) }
+                    DispatchQueue.main.async {
+                        guard let self, self.items.contains(where: { $0.id == id && $0.status == .downloading }) else {
+                            dl.cancel { _ in }
+                            return
+                        }
+                        self.items.removeAll { $0.id == id }
+                        self.privateStores[id] = nil
+                        self.privateResume[id] = nil
+                        self.attachWKDownload(dl, referer: item.refererURL, store: store)
+                    }
                 }
             } else {
                 launchGenericFast(item)
@@ -1063,7 +1317,6 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
 
     func cancel(_ id: UUID) {
         stopActiveTasks(for: id, saveResume: false)
-        clean(id)
         if let i = items.firstIndex(where: { $0.id == id }) {
             items[i].status = .cancelled; items[i].speedBytesPerSec = 0; items[i].statusNote = nil
         }
@@ -1071,12 +1324,22 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
 
     func delete(_ item: AvDownloadItem) {
         stopActiveTasks(for: item.id, saveResume: false)
-        clean(item.id)
-        try? FileManager.default.removeItem(at: fileURL(for: item))
+        if let current = items.first(where: { $0.id == item.id }), current.status == .completed,
+           !items.contains(where: { $0.id != current.id && $0.localFileName.caseInsensitiveCompare(current.localFileName) == .orderedSame }) {
+            let file = fileURL(for: current).standardizedFileURL
+            var directory: ObjCBool = false
+            if file.deletingLastPathComponent().path == dlDir.standardizedFileURL.path,
+               FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         items.removeAll { $0.id == item.id }
+        privateStores[item.id] = nil
+        privateResume[item.id] = nil
     }
 
     private func clean(_ id: UUID) {
+        privateResume[id] = nil
         AvDynamicDownloader.removeWorkspace(in: partDir, id: id)
         try? FileManager.default.removeItem(at: partURL(id))
         try? FileManager.default.removeItem(at: resumeURL(id))
@@ -1084,29 +1347,33 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
 
     private func launchVideo(_ id: UUID) {
+        let store = sourceStore(id)
         guard let snap = items.first(where: { $0.id == id }), let u = URL(string: snap.sourceURL) else { return }
         videoTasks[id] = Task { [weak self] in
             guard let self = self else { return }
-            let dst = self.dlDir.appendingPathComponent(snap.localFileName)
+            // Conversion and format detection may rename files. Keep all intermediate
+            // names in a fresh, per-attempt workspace until publication succeeds.
+            let stage = self.partDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let dst = stage.appendingPathComponent("video").appendingPathExtension((snap.localFileName as NSString).pathExtension)
             do {
-                if snap.format == "HLS" || snap.sourceURL.lowercased().contains(".m3u8") { try await self.dlHLS(u, ref: snap.refererURL, dst: dst, id: id) }
-                else { try await self.dlDirect(u, ref: snap.refererURL, dst: dst, id: id) }
+                try Task.checkCancellation()
+                try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: stage) }
+                if snap.format == "HLS" || snap.sourceURL.lowercased().contains(".m3u8") { try await self.dlHLS(u, ref: snap.refererURL, dst: dst, id: id, store: store) }
+                else { try await self.dlDirect(u, ref: snap.refererURL, dst: dst, id: id, store: store) }
+                try Task.checkCancellation()
                 let valid = try self.finalizeVideo(dst)
                 let finalURL = await self.compressIfNeeded(valid, targetH: snap.targetCompressHeight, id: id)
-                let sz = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? Int64) ?? 0
-                await MainActor.run {
-                    if let i = self.items.firstIndex(where: { $0.id == id }) {
-                        self.items[i].localFileName = finalURL.lastPathComponent; self.items[i].status = .completed; self.items[i].progress = 1
-                        self.items[i].statusNote = nil; self.items[i].errorMessage = nil; self.items[i].speedBytesPerSec = 0
-                        if sz > 0 { self.items[i].downloadedBytes = sz; self.items[i].totalBytes = sz }
-                        self.promptSaveItem = self.items[i]
-                    }
-                    self.videoTasks.removeValue(forKey: id)
+                try await MainActor.run {
+                    try Task.checkCancellation()
+                    try self.publish(finalURL, item: snap)
+                    self.videoTasks[id] = nil
                 }
             } catch is CancellationError {
                 await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .downloading { self.items[i].status = .paused; self.items[i].speedBytesPerSec = 0 }; self.videoTasks.removeValue(forKey: id) }
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled else { self.videoTasks.removeValue(forKey: id); return }
                     if let i = self.items.firstIndex(where: { $0.id == id }) {
                         self.items[i].speedBytesPerSec = 0
                         if avIsNetErr(error) { self.items[i].status = .waitingForNetwork; self.items[i].statusNote = "Connection lost — auto-resumes" }
@@ -1124,20 +1391,22 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let preset = h >= 1080 ? AVAssetExportPreset1920x1080 : h >= 720 ? AVAssetExportPreset1280x720 : h >= 480 ? AVAssetExportPreset640x480 : h >= 360 ? AVAssetExportPresetMediumQuality : AVAssetExportPresetLowQuality
         guard let exp = AVAssetExportSession(asset: AVURLAsset(url: input), presetName: preset) else { return input }
         let out = input.deletingLastPathComponent().appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_c\(h)p.mp4")
-        try? FileManager.default.removeItem(at: out); exp.outputURL = out; exp.outputFileType = .mp4; exp.shouldOptimizeForNetworkUse = true
-        await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i].status = .converting; self.items[i].progress = 0; self.items[i].speedBytesPerSec = 0; self.items[i].statusNote = "Compressing to \(h)p..." } }
+        exp.outputURL = out; exp.outputFileType = .mp4; exp.shouldOptimizeForNetworkUse = true
+        await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), !Task.isCancelled { self.items[i].status = .converting; self.items[i].progress = 0; self.items[i].speedBytesPerSec = 0; self.items[i].statusNote = "Compressing to \(h)p..." } }
         let poll = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000); let p = Double(exp.progress)
                 await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .converting { self.items[i].progress = min(0.99, p); self.items[i].statusNote = "Compressing to \(h)p (\(Int(p*100))%)..." } }
             }
         }
-        let ok: Bool = await withCheckedContinuation { c in exp.exportAsynchronously { c.resume(returning: exp.status == .completed) } }; poll.cancel()
-        if ok, FileManager.default.fileExists(atPath: out.path) {
-            try? FileManager.default.removeItem(at: input); let dst = input.deletingPathExtension().appendingPathExtension("mp4"); try? FileManager.default.removeItem(at: dst)
-            return (try? FileManager.default.moveItem(at: out, to: dst)) != nil ? dst : out
-        }
-        try? FileManager.default.removeItem(at: out); return input
+        let ok: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                exp.exportAsynchronously { c.resume(returning: exp.status == .completed) }
+                if Task.isCancelled { exp.cancelExport() }
+            }
+        } onCancel: { exp.cancelExport() }
+        poll.cancel()
+        return ok && FileManager.default.fileExists(atPath: out.path) ? out : input
     }
     private func finalizeVideo(_ url: URL) throws -> URL {
         let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
@@ -1146,27 +1415,27 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         switch AvMediaValidator.inspectFile(url) {
         case .invalidHTML: try? FileManager.default.removeItem(at: url); throw AvDLError.bad("Server sent HTML instead of video.")
         case .mpegTS:
-            if url.pathExtension.lowercased() != "ts" { let t = url.deletingPathExtension().appendingPathExtension("ts"); try? FileManager.default.removeItem(at: t); try FileManager.default.moveItem(at: url, to: t); return t }
+            if url.pathExtension.lowercased() != "ts" { let t = url.deletingPathExtension().appendingPathExtension("ts"); try FileManager.default.moveItem(at: url, to: t); return t }
             return url
         case .webm:
             if url.pathExtension.lowercased() != "webm" && url.pathExtension.lowercased() != "mkv" {
-                let w = url.deletingPathExtension().appendingPathExtension("webm"); try? FileManager.default.removeItem(at: w); try FileManager.default.moveItem(at: url, to: w); return w
+                let w = url.deletingPathExtension().appendingPathExtension("webm"); try FileManager.default.moveItem(at: url, to: w); return w
             }
             return url
         default: return url
         }
     }
 
-    private func dlDirect(_ u: URL, ref: String, dst: URL, id: UUID) async throws {
+    private func dlDirect(_ u: URL, ref: String, dst: URL, id: UUID, store: WKWebsiteDataStore) async throws {
         let p = partURL(id)
         let existingSingle = (try? FileManager.default.attributesOfItem(atPath: p.path)[.size] as? Int64) ?? 0
         let hasDyn = AvDynamicDownloader.hasLedger(in: partDir, id: id)
 
         if (existingSingle == 0 || hasDyn), let firstProf = AvBypass.all(primaryUA).first {
             try Task.checkCancellation()
-            let dynReq = await buildReq(u, ref: ref, prof: firstProf)
+            let dynReq = await buildReq(u, ref: ref, prof: firstProf, store: store)
             let dyn = AvDynamicDownloader(
-                request: dynReq, destinationURL: dst, partDir: partDir, id: id, maxConnections: 6, validateMedia: true,
+                request: dynReq, destinationURL: dst, partDir: partDir, id: id, maxConnections: self.connectionBudget, validateMedia: true,
                 onProgress: { [weak self] w, e, spd, workers in
                     DispatchQueue.main.async {
                         guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
@@ -1178,6 +1447,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 onMerging: { [weak self] in
                     DispatchQueue.main.async {
                         guard let s = self, let i = s.items.firstIndex(where: { $0.id == id }) else { return }
+                        guard s.items[i].status == .downloading else { return }
                         s.items[i].status = .merging; s.items[i].progress = 0.99; s.items[i].statusNote = "Combining chunks..."
                     }
                 }
@@ -1202,7 +1472,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             try Task.checkCancellation(); if idx > 0 { await note(id, "Bypass: \(prof.name)...") }
             var r = 0
             while r < 3 {
-                try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: prof)
+                try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: prof, store: store)
                 do {
                     try await AvStreamWriter().stream(req, to: p) { [weak self] w, e, spd in
                         DispatchQueue.main.async {
@@ -1212,7 +1482,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                             s.items[i].statusNote = idx == 0 ? nil : "Bypass: \(prof.name)"
                         }
                     }
-                    try? FileManager.default.removeItem(at: dst); try FileManager.default.moveItem(at: p, to: dst); return
+                    try Task.checkCancellation(); try FileManager.default.moveItem(at: p, to: dst); return
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     lastErr = error
@@ -1224,14 +1494,14 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         throw lastErr
     }
 
-    private func dlHLS(_ u: URL, ref: String, dst: URL, id: UUID) async throws {
-        let (d, _) = try await fetchBypass(u, ref: ref)
+    private func dlHLS(_ u: URL, ref: String, dst: URL, id: UUID, store: WKWebsiteDataStore) async throws {
+        let (d, _) = try await fetchBypass(u, ref: ref, store: store)
         guard var txt = String(data: d, encoding: .utf8), txt.contains("#EXTM3U") else { throw AvDLError.bad("Invalid HLS playlist.") }
         var base = u
         if txt.contains("#EXT-X-STREAM-INF") {
             let f = AvDetectedVideo(title: "Video", url: u.absoluteString, qualityLabel: "HLS", format: "HLS", referer: ref, sortScore: 780, estimatedBytes: nil)
-            if let b = (await parseHLS(u, base: f)).sorted(by: { $0.sortScore > $1.sortScore }).first, let bu = URL(string: b.url) {
-                base = bu; let (vd, _) = try await fetchBypass(bu, ref: ref); if let vt = String(data: vd, encoding: .utf8) { txt = vt }
+            if let b = (await parseHLS(u, base: f, store: store)).sorted(by: { $0.sortScore > $1.sortScore }).first, let bu = URL(string: b.url) {
+                base = bu; let (vd, _) = try await fetchBypass(bu, ref: ref, store: store); if let vt = String(data: vd, encoding: .utf8) { txt = vt }
             }
         }
         if txt.contains("#EXT-X-KEY") && !txt.contains("METHOD=NONE") { throw AvDLError.encrypted }
@@ -1252,9 +1522,9 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         try await withThrowingTaskGroup(of: Int64.self) { g in
             func add(_ idx: Int) {
                 let su = segs[idx], f = dir.appendingPathComponent("s_\(idx).ts")
-                g.addTask { try Task.checkCancellation(); let raw = try await self.fetchSeg(su, ref: ref, profs: profs, s: s); let cl = AvMediaValidator.cleanSeg(raw); try cl.write(to: f); return Int64(cl.count) }
+                g.addTask { try Task.checkCancellation(); let raw = try await self.fetchSeg(su, ref: ref, profs: profs, s: s, store: store); let cl = AvMediaValidator.cleanSeg(raw); try cl.write(to: f); return Int64(cl.count) }
             }
-            while nxt < min(6, pending.count) { add(pending[nxt]); nxt += 1 }
+            while nxt < min(connectionBudget, pending.count) { add(pending[nxt]); nxt += 1 }
             for try await b in g {
                 done += 1; sess += b; let tot = existing + sess, prog = min(0.98, Double(done)/Double(total)), spd = Double(sess)/max(0.25, Date().timeIntervalSince(start))
                 await MainActor.run {
@@ -1266,20 +1536,21 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 if nxt < pending.count { add(pending[nxt]); nxt += 1 }
             }
         }
-        await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i].status = .merging; self.items[i].progress = 0.99; self.items[i].statusNote = "Combining..." } }
-        try? FileManager.default.removeItem(at: dst); FileManager.default.createFile(atPath: dst.path, contents: nil)
+        await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), !Task.isCancelled { self.items[i].status = .merging; self.items[i].progress = 0.99; self.items[i].statusNote = "Combining..." } }
+        try Task.checkCancellation()
+        try Data().write(to: dst, options: .withoutOverwriting)
         let w = try FileHandle(forWritingTo: dst); defer { try? w.close() }
         for i in 0..<total {
             let r = try FileHandle(forReadingFrom: dir.appendingPathComponent("s_\(i).ts")); defer { try? r.close() }
-            while let c = try r.read(upToCount: 1_048_576), !c.isEmpty { try w.write(contentsOf: c) }
+            while let c = try r.read(upToCount: 1_048_576), !c.isEmpty { try Task.checkCancellation(); try w.write(contentsOf: c) }
         }
         try? FileManager.default.removeItem(at: dir)
     }
-    private func fetchSeg(_ u: URL, ref: String, profs: [AvBypass], s: URLSession) async throws -> Data {
+    private func fetchSeg(_ u: URL, ref: String, profs: [AvBypass], s: URLSession, store: WKWebsiteDataStore) async throws -> Data {
         var last: Error = AvDLError.http(410)
         for p in profs {
             for att in 0..<2 {
-                try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: p)
+                try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: p, store: store)
                 do {
                     let (d, r) = try await s.data(for: req)
                     if let h = r as? HTTPURLResponse {
@@ -1292,12 +1563,12 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         throw last
     }
-    private func fetchBypass(_ u: URL, ref: String) async throws -> (Data, AvBypass) {
+    private func fetchBypass(_ u: URL, ref: String, store: WKWebsiteDataStore) async throws -> (Data, AvBypass) {
         var last: Error = AvDLError.http(410)
         for p in AvBypass.all(primaryUA) {
-            try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: p)
+            try Task.checkCancellation(); let req = await buildReq(u, ref: ref, prof: p, store: store)
             do {
-                let (d, r) = try await URLSession.shared.data(for: req)
+                let (d, r) = try await isolatedData(req)
                 if let h = r as? HTTPURLResponse {
                     if (200...299).contains(h.statusCode) { if AvMediaValidator.inspect(d) == .invalidHTML { last = AvDLError.bad("HTML"); continue }; return (d, p) }
                     last = AvDLError.http(h.statusCode)
@@ -1306,8 +1577,10 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         throw last
     }
-    private func buildReq(_ u: URL, ref: String, prof: AvBypass, isVideo: Bool = true) async -> URLRequest {
+    private func buildReq(_ u: URL, ref: String, prof: AvBypass, store: WKWebsiteDataStore, isVideo: Bool = true) async -> URLRequest {
         var r = URLRequest(url: u)
+        r.httpShouldHandleCookies = false
+        r.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "transfer.wifi")
         r.setValue(prof.ua, forHTTPHeaderField: "User-Agent"); r.setValue("*/*", forHTTPHeaderField: "Accept"); r.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         switch prof.ref {
         case .full: if !ref.isEmpty { r.setValue(ref, forHTTPHeaderField: "Referer") }
@@ -1317,10 +1590,15 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         if prof.origin, let ru = URL(string: ref), let sc = ru.scheme, let h = ru.host { r.setValue("\(sc)://\(h)", forHTTPHeaderField: "Origin") }
         if prof.secFetch && isVideo { r.setValue("video", forHTTPHeaderField: "Sec-Fetch-Dest"); r.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode") }
         if prof.cookies {
-            let all: [HTTPCookie] = await withCheckedContinuation { c in DispatchQueue.main.async { WKWebsiteDataStore.default().httpCookieStore.getAllCookies { c.resume(returning: $0) } } }
-            let h = (u.host ?? "").lowercased()
-            let m = all.filter { let d = $0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")); return h == d || h.hasSuffix("." + d) }
-            if !m.isEmpty { r.setValue(m.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie") }
+            let all: [HTTPCookie] = await withCheckedContinuation { c in DispatchQueue.main.async { store.httpCookieStore.getAllCookies { c.resume(returning: $0) } } }
+            // Let Foundation apply domain, path, expiry and secure-cookie rules.
+            let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
+            all.forEach { jar?.setCookie($0) }
+            if let cookies = jar?.cookies(for: u), !cookies.isEmpty {
+                for (key, value) in HTTPCookie.requestHeaderFields(with: cookies) {
+                    r.setValue(value, forHTTPHeaderField: key)
+                }
+            }
         }
         return r
     }
@@ -1329,7 +1607,18 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         guard let d = UserDefaults.standard.data(forKey: key), let v = try? JSONDecoder().decode([AvDownloadItem].self, from: d) else { return }
         items = v.map { var c = $0; if [.downloading,.merging,.converting].contains(c.status) { c.status = .paused; c.speedBytesPerSec = 0; c.statusNote = "Paused — tap Resume" }; return c }
     }
-    private func save() { if let d = try? JSONEncoder().encode(items) { UserDefaults.standard.set(d, forKey: key) } }
+    private func save() {
+        lastSave = Date()
+        let records: [AvDownloadItem] = items.compactMap { item in
+            guard privateStores[item.id] != nil else { return item }
+            guard item.status == .completed else { return nil }
+            var copy = item
+            copy.sourceURL = ""
+            copy.refererURL = ""
+            return copy
+        }
+        if let d = try? JSONEncoder().encode(records) { UserDefaults.standard.set(d, forKey: key) }
+    }
 }
 
 // MARK: - Tab & Browser Store
@@ -1359,7 +1648,70 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     @Published var activeVideoDuration = 0.0
     @Published var isInWebFullscreen = false
 
-    let webView: WKWebView
+    private(set) var resident: WKWebView?
+    private var resumeOffset: CGFloat?
+    private var resumeURL: URL?
+    private var safeMethod = true
+    var lastUsed = Date()
+    var sessionChanged: (() -> Void)?
+    var webView: WKWebView {
+        if let resident { return resident }
+        return createWebView()
+    }
+
+    var page: AvSession.Page {
+        let y = resumeOffset ?? resident?.scrollView.contentOffset.y ?? 0
+        let entry = AvSession.Page(address: urlString, title: String(title.prefix(256)),
+                                   offset: y.isFinite ? Double(max(0, y)) : 0)
+        guard !isPrivate, !isStartPage, safeMethod, entry.url != nil else {
+            return .init(address: "", title: "", offset: 0)
+        }
+        return entry
+    }
+
+    func restore(_ entry: AvSession.Page) {
+        guard !isPrivate, let url = entry.url else { return }
+        isStartPage = false
+        urlString = url.absoluteString
+        displayHost = Self.cleanHost(url)
+        title = entry.title.isEmpty ? displayHost : entry.title
+        resumeURL = url
+        resumeOffset = CGFloat(entry.offset)
+    }
+
+    func activate() {
+        lastUsed = Date()
+        guard resident == nil, let url = resumeURL else { return }
+        userHost = url.host?.lowercased()
+        webView.load(URLRequest(url: url))
+    }
+
+    func suspendIfIdle(stillInactive: @escaping () -> Bool) {
+        guard !isPrivate, let view = resident, !view.isLoading, !isInWebFullscreen,
+              let url = page.url, view.url == url else { return }
+        let stamp = lastUsed
+        view.requestMediaPlaybackState { [weak self, weak view] state in
+            guard state == .none, let view else { return }
+            let check = "window.avEdited === false && !document.querySelector('iframe,frame,textarea,[contenteditable],input:not([type=hidden]),audio,video')"
+            view.evaluateJavaScript(check, in: nil, in: .defaultClient) { result in
+                guard case .success(let value) = result, value as? Bool == true,
+                      let self, self.resident === view, self.lastUsed == stamp,
+                      stillInactive(), !view.isLoading, view.url == url,
+                      !self.isInWebFullscreen, self.page.url == url else { return }
+                self.resumeOffset = view.scrollView.contentOffset.y
+                self.resumeURL = url
+                self.obs.removeAll()
+                view.navigationDelegate = nil
+                view.uiDelegate = nil
+                view.scrollView.delegate = nil
+                view.removeFromSuperview()
+                self.resident = nil
+                self.canGoBack = false
+                self.canGoForward = false
+                self.detectedVideos.removeAll()
+            }
+        }
+    }
     weak var dl: AvDownloadManager?
     var onHistory: ((String, String) -> Void)?
     var onOpenPicker: (() -> Void)?
@@ -1374,18 +1726,25 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     var downloadPDFs: Bool
     private var obs: [NSKeyValueObservation] = []
     private var lastY: CGFloat = 0
+    private var scrollDistance: CGFloat = 0
     private var userHost: String?
     private var lastImg: (url: URL, at: Date)?
 
     init(isPrivate: Bool, dark: Bool, mobile: Bool, adBlock: Bool, popBlock: Bool, downloadPDFs: Bool, dl: AvDownloadManager) {
         self.isPrivate = isPrivate; self.isDark = dark; self.isMobile = mobile; self.isAdBlock = adBlock; self.isPopBlock = popBlock; self.downloadPDFs = downloadPDFs; self.dl = dl
+        super.init()
+    }
+
+    private func createWebView() -> WKWebView {
+        let popBlock = isPopBlock, mobile = isMobile
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true; cfg.allowsPictureInPictureMediaPlayback = true; cfg.allowsAirPlayForMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.preferences.isElementFullscreenEnabled = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = !popBlock
         cfg.defaultWebpagePreferences.preferredContentMode = mobile ? .mobile : .desktop; cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         if isPrivate { cfg.websiteDataStore = .nonPersistent() }
-        webView = WKWebView(frame: .zero, configuration: cfg); super.init()
+        let webView = WKWebView(frame: .zero, configuration: cfg)
+        resident = webView
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
         configureScripts()
         webView.navigationDelegate = self; webView.uiDelegate = self; webView.scrollView.delegate = self
@@ -1401,29 +1760,33 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             webView.observe(\.url, options: [.new]) { [weak self] w, _ in
                 DispatchQueue.main.async {
                     guard let s = self, let u = w.url, !s.isStartPage else { return }
-                    if s.urlString != u.absoluteString { s.detectedVideos.removeAll(); s.activeVideoHeight = 0; s.activeVideoSrc = ""; s.activeVideoDuration = 0 }
-                    s.urlString = u.absoluteString; s.displayHost = Self.cleanHost(u)
+                    if s.urlString != u.absoluteString { s.snapshot = nil; s.detectedVideos.removeAll(); s.activeVideoHeight = 0; s.activeVideoSrc = ""; s.activeVideoDuration = 0 }
+                    s.urlString = u.absoluteString; s.displayHost = Self.cleanHost(u); s.sessionChanged?()
                 }
             }
         ]
+        return webView
     }
-    deinit { webView.configuration.userContentController.removeScriptMessageHandler(forName: "avengerVideo") }
+    deinit { resident?.configuration.userContentController.removeScriptMessageHandler(forName: "avengerVideo") }
 
     func configureScripts() {
+        guard let webView = resident else { return }
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
         webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = !isPopBlock; webView.configuration.preferences.isElementFullscreenEnabled = true
+        let edits = "window.avEdited = false; document.addEventListener('input', () => { window.avEdited = true }, true)"
+        ucc.addUserScript(WKUserScript(source: edits, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         ucc.addUserScript(WKUserScript(source: AvScripts.universalDLJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if isPopBlock { ucc.addUserScript(WKUserScript(source: AvScripts.popUpJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)) }
         if isAdBlock {
             ucc.addUserScript(WKUserScript(source: AvScripts.adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            AvAdBlockerEngine.shared.prepare { [weak self] l in guard let s = self, s.isAdBlock, let l = l else { return }; s.webView.configuration.userContentController.add(l) }
+            AvAdBlockerEngine.shared.prepare { [weak self] l in guard let s = self, s.isAdBlock, let l = l else { return }; s.resident?.configuration.userContentController.add(l) }
         }
         ucc.addUserScript(WKUserScript(source: AvScripts.fullscreenJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: AvScripts.snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: AvScripts.videoOverlayJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
     }
 
-    func updateProtection(ad: Bool, pop: Bool) { isAdBlock = ad; isPopBlock = pop; configureScripts(); if !isStartPage { webView.reload() } }
+    func updateProtection(ad: Bool, pop: Bool) { isAdBlock = ad; isPopBlock = pop; configureScripts(); if !isStartPage { resident?.reload() } }
     func enterFullscreen() { webView.evaluateJavaScript("if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen();", completionHandler: nil) }
     func refreshVideos() { detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0; webView.evaluateJavaScript("if(window.__avengerResetAndRescan)window.__avengerResetAndRescan();", completionHandler: nil) }
 
@@ -1452,7 +1815,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         case "downloadIntent":
             if let s = b["url"] as? String, let u = URL(string: s) {
                 let name = AvFile.resolveFilename(response: nil, url: u)
-                DispatchQueue.main.async { self.onConfirmDL?(AvPendingDownload(url: u, referer: self.urlString, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil))) }
+                DispatchQueue.main.async { self.onConfirmDL?(AvPendingDownload(url: u, referer: self.urlString, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil), store: self.webView.configuration.websiteDataStore)) }
             }
         case "dataDL":
             if let du = b["dataUrl"] as? String { DispatchQueue.main.async { self.dl?.saveDataURL(du, name: (b["name"] as? String) ?? "download") } }
@@ -1485,18 +1848,19 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             : (!t.contains(" ") && (t.contains(".") || t.lowercased().hasPrefix("localhost"))) ? URL(string: "https://\(t)")
             : URL(string: "https://www.google.com/search?q=\(t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t)")
         guard let target = u else { return }
+        resumeURL = nil; resumeOffset = nil; safeMethod = true; snapshot = nil
         userHost = target.host?.lowercased(); isStartPage = false; isScrolledCompact = false; detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0
-        urlString = target.absoluteString; displayHost = Self.cleanHost(target); title = displayHost; webView.load(buildReq(target))
+        urlString = target.absoluteString; displayHost = Self.cleanHost(target); title = displayHost; webView.load(buildReq(target)); sessionChanged?()
     }
-    func goHome() { webView.stopLoading(); isStartPage = true; isScrolledCompact = false; isInWebFullscreen = false; detectedVideos.removeAll(); title = "Start Page"; urlString = ""; displayHost = "" }
+    func goHome() { resumeURL = nil; resumeOffset = nil; resident?.stopLoading(); isStartPage = true; isScrolledCompact = false; isInWebFullscreen = false; detectedVideos.removeAll(); title = "Start Page"; urlString = ""; displayHost = ""; sessionChanged?() }
     func goBackOrHome() { if webView.canGoBack { webView.goBack() } else { goHome() } }
-    func applyDark(_ on: Bool) { isDark = on; if !isStartPage { webView.evaluateJavaScript(on ? AvScripts.darkOnJS : AvScripts.darkOffJS, completionHandler: nil) } }
+    func applyDark(_ on: Bool) { isDark = on; if !isStartPage { resident?.evaluateJavaScript(on ? AvScripts.darkOnJS : AvScripts.darkOffJS, completionHandler: nil) } }
     func applyMobile(_ on: Bool) {
-        isMobile = on; webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .mobile : .desktop; webView.customUserAgent = nil; configureScripts()
+        isMobile = on; guard let webView = resident else { return }; webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .mobile : .desktop; webView.customUserAgent = nil; configureScripts()
         if !isStartPage { detectedVideos.removeAll(); if let u = webView.url { webView.load(buildReq(u)) } else { webView.reload() } }
     }
     func captureTabSnapshot(completion: (() -> Void)? = nil) {
-        guard !isStartPage, webView.bounds.width > 10, webView.bounds.height > 10 else {
+        guard !isStartPage, let webView = resident, webView.bounds.width > 10, webView.bounds.height > 10 else {
             completion?()
             return
         }
@@ -1508,7 +1872,9 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         }
         // Fallback so zoom animation never stalls if WebKit delays snapshot
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { finish() }
-        webView.takeSnapshot(with: WKSnapshotConfiguration()) { [weak self] img, _ in
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = NSNumber(value: Double(min(220, webView.bounds.width)))
+        webView.takeSnapshot(with: config) { [weak self] img, _ in
             DispatchQueue.main.async {
                 if let img = img { self?.snapshot = img }
                 finish()
@@ -1531,8 +1897,8 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
                     let data = useJPEG ? image.jpegData(compressionQuality: 0.9) : image.pngData()
                     guard let bytes = data else { completion(nil); return }
                     let name = "\(AvFile.sanitize(String(pageTitle.prefix(36))))_full_\(Int(Date().timeIntervalSince1970)).\(ext)"
-                    let fileURL = AvFile.uniqueURL(in: manager.dlDir, filename: name)
-                    try? bytes.write(to: fileURL)
+                    let fileURL = manager.dlDir.appendingPathComponent(manager.reservedName(name))
+                    guard (try? bytes.write(to: fileURL, options: .withoutOverwriting)) != nil else { completion(nil); return }
                     manager.registerCompletedImage(url: fileURL, title: "\(pageTitle) (Screenshot)")
                     AvPhotoSaver.save(fileURL: fileURL, fallback: image) { ok, msg in
                         completion(AvScreenshotResult(image: image, fileURL: fileURL, pageTitle: pageTitle, savedToPhotos: ok, statusText: msg))
@@ -1562,7 +1928,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func downloadCurrentPageFile() {
         guard let u = URL(string: urlString) else { return }
         let name = AvFile.resolveFilename(response: nil, url: u, fallback: title)
-        dl?.startGeneric(url: u, referer: urlString, filename: name, mime: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil))
+        dl?.startGeneric(url: u, referer: urlString, filename: name, mime: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil), store: webView.configuration.websiteDataStore)
         onToast?("Downloading \(name)")
     }
 
@@ -1571,6 +1937,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         preferences.preferredContentMode = isMobile ? .mobile : .desktop; preferences.allowsContentJavaScript = true
         if nav.shouldPerformDownload { decisionHandler(.download, preferences); return }
         if let u = nav.request.url {
+            if nav.targetFrame?.isMainFrame == true { safeMethod = nav.request.httpMethod == "GET" }
             if AvAdBlockerEngine.isCaptchaURL(u) || u.scheme == "about" { decisionHandler(.allow, preferences); return }
             let main = nav.targetFrame?.isMainFrame ?? false, h = (u.host ?? "").lowercased()
             if !main && isAdBlock && AvAdBlockerEngine.isAdURL(u) { DispatchQueue.main.async { self.onBlockedAd?() }; decisionHandler(.cancel, preferences); return }
@@ -1586,23 +1953,32 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         decisionHandler(.allow)
     }
     func webView(_ wv: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString); self.onToast?("Download started") }
+        DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString, store: wv.configuration.websiteDataStore); self.onToast?("Download started") }
     }
     func webView(_ wv: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString); self.onToast?("Download started") }
+        DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString, store: wv.configuration.websiteDataStore); self.onToast?("Download started") }
     }
     func webView(_ wv: WKWebView, didFinish nav: WKNavigation!) {
+        let restoring = resumeURL != nil && resumeURL == wv.url
+        if restoring, let y = resumeOffset {
+            let scroll = wv.scrollView
+            let bottom = max(0, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            scroll.setContentOffset(CGPoint(x: 0, y: min(y, bottom)), animated: false)
+        }
+        resumeURL = nil
+        resumeOffset = nil
+        sessionChanged?()
         if let u = wv.url, !AvAdBlockerEngine.isCaptchaURL(u), isDark {
             wv.evaluateJavaScript(AvScripts.darkOnJS, completionHandler: nil)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.captureTabSnapshot() }
-        guard !isPrivate, !isStartPage, let u = wv.url?.absoluteString else { return }
+        guard !restoring, !isPrivate, !isStartPage, let u = wv.url?.absoluteString else { return }
         onHistory?((wv.title ?? "").isEmpty ? displayHost : (wv.title ?? displayHost), u)
     }
     func webView(_ wv: WKWebView, createWebViewWith cfg: WKWebViewConfiguration, for nav: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let u = nav.request.url, AvFile.isDownloadableURL(u), !AvAdBlockerEngine.isAdURL(u) {
             let name = AvFile.resolveFilename(response: nil, url: u)
-            DispatchQueue.main.async { self.onConfirmDL?(AvPendingDownload(url: u, referer: self.urlString, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil))) }
+            DispatchQueue.main.async { self.onConfirmDL?(AvPendingDownload(url: u, referer: self.urlString, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil), store: wv.configuration.websiteDataStore)) }
             return nil
         }
         if isPopBlock { DispatchQueue.main.async { self.onBlockedPopup?(nav.request.url?.host ?? "Pop-up") }; return nil }
@@ -1614,11 +1990,11 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         if let img = lastImg, Date().timeIntervalSince(img.at) < 3.5 {
             let imgURL = img.url, ref = urlString
             actions.append(UIAction(title: "Save Image to Photos", image: UIImage(systemName: "photo.on.rectangle")) { [weak self] _ in
-                self?.dl?.saveRemoteImageToPhotos(url: imgURL, referer: ref) { _, msg in self?.onToast?(msg) }
+                self?.dl?.saveRemoteImageToPhotos(url: imgURL, referer: ref, store: wv.configuration.websiteDataStore) { _, msg in self?.onToast?(msg) }
             })
             actions.append(UIAction(title: "Download Image to Files", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
                 let name = AvFile.resolveFilename(response: nil, url: imgURL, fallback: "image.jpg")
-                self?.dl?.startGeneric(url: imgURL, referer: ref, filename: name, mime: "image/jpeg", expectedBytes: 0, category: .image)
+                self?.dl?.startGeneric(url: imgURL, referer: ref, filename: name, mime: "image/jpeg", expectedBytes: 0, category: .image, store: wv.configuration.websiteDataStore)
                 self?.onToast?("Downloading \(name)")
             })
             actions.append(UIAction(title: "Copy Image URL", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
@@ -1629,22 +2005,45 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             let ref = urlString
             actions.append(UIAction(title: "Download Link", image: UIImage(systemName: "arrow.down.doc")) { [weak self] _ in
                 let name = AvFile.resolveFilename(response: nil, url: link)
-                self?.onConfirmDL?(AvPendingDownload(url: link, referer: ref, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil)))
+                self?.onConfirmDL?(AvPendingDownload(url: link, referer: ref, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil), store: wv.configuration.websiteDataStore))
             })
         }
         if actions.isEmpty { completionHandler(nil); return }
         completionHandler(UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in UIMenu(title: "", children: actions) })
     }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { sessionChanged?() }
+    }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { sessionChanged?() }
     func scrollViewDidScroll(_ sv: UIScrollView) {
         guard !isStartPage, !isInWebFullscreen else { return }
-        let y = sv.contentOffset.y, d = y - lastY
-        if y > 60 && d > 14 && !isScrolledCompact { DispatchQueue.main.async { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { self.isScrolledCompact = true } } }
-        else if (d < -14 || y <= 10) && isScrolledCompact { DispatchQueue.main.async { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { self.isScrolledCompact = false } } }
+        let y = sv.contentOffset.y
+        let delta = y - lastY
         lastY = y
+        guard sv.isDragging || sv.isDecelerating else { scrollDistance = 0; return }
+        if delta * scrollDistance < 0 { scrollDistance = 0 }
+        scrollDistance += delta
+        let collapse = y > 60 && scrollDistance > 28
+        let expand = y <= 10 || scrollDistance < -18
+        guard (collapse && !isScrolledCompact) || (expand && isScrolledCompact) else { return }
+        scrollDistance = 0
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { isScrolledCompact = collapse }
     }
 }
 
 final class AvBrowserStore: ObservableObject {
+    @Published var restoreSession = UserDefaults.standard.object(forKey: "av_restore_tabs") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(restoreSession, forKey: "av_restore_tabs")
+            if restoreSession { saveSession() } else { AvSession.clear() }
+        }
+    }
+    @Published var suspendTabs = UserDefaults.standard.object(forKey: "av_suspend_tabs") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(suspendTabs, forKey: "av_suspend_tabs")
+            if suspendTabs { trim(urgent: false) }
+        }
+    }
     @Published var normalTabs: [AvTab] = []
     @Published var privateTabs: [AvTab] = []
     @Published var isPrivate = false { didSet { bind() } }
@@ -1655,11 +2054,10 @@ final class AvBrowserStore: ObservableObject {
     @Published var history: [AvHistoryEntry] = [] { didSet { save(history, "av_hist_v2") } }
     @Published var readingList: [AvReadingItem] = [] { didSet { save(readingList, "av_read_v2") } }
     @Published var adaptiveDark: Bool { didSet { UserDefaults.standard.set(adaptiveDark, forKey: "av_dark_v2"); allTabs.forEach { $0.applyDark(adaptiveDark) } } }
-    @Published var isMobileMode = false { didSet { allTabs.forEach { $0.applyMobile(isMobileMode) } } }
+    @Published var isMobileMode = false { didSet { allTabs.forEach { $0.applyMobile(isMobileMode) }; scheduleSave() } }
     @Published var adBlocker: Bool { didSet { UserDefaults.standard.set(adBlocker, forKey: "av_ad_v1"); allTabs.forEach { $0.updateProtection(ad: adBlocker, pop: popUpBlocker) } } }
     @Published var popUpBlocker: Bool { didSet { UserDefaults.standard.set(popUpBlocker, forKey: "av_pop_v1"); allTabs.forEach { $0.updateProtection(ad: adBlocker, pop: popUpBlocker) } } }
     @Published var downloadPDFs: Bool { didSet { UserDefaults.standard.set(downloadPDFs, forKey: "av_pdf_v1"); allTabs.forEach { $0.downloadPDFs = downloadPDFs } } }
-    @Published var showWhatsNew: Bool { didSet { UserDefaults.standard.set(showWhatsNew, forKey: "av_wn_v2") } }
     @Published var showAllFavs = true
     @Published var showVideoPicker = false
     @Published var pendingDL: AvPendingDownload?
@@ -1669,6 +2067,9 @@ final class AvBrowserStore: ObservableObject {
     @Published var recentlyClosed: [AvClosedTabSnapshot] = []
 
     let dl: AvDownloadManager
+    private var lifecycle = Set<AnyCancellable>()
+    private var saveWork: DispatchWorkItem?
+    private var trimWork: DispatchWorkItem?
     private var activeObs: AnyCancellable?
     private var toastWork: DispatchWorkItem?
     private var allTabs: [AvTab] { normalTabs + privateTabs }
@@ -1678,15 +2079,60 @@ final class AvBrowserStore: ObservableObject {
     init(dl: AvDownloadManager) {
         self.dl = dl
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
-        let d = UserDefaults.standard.bool(forKey: "av_dark_v2"), wn = UserDefaults.standard.object(forKey: "av_wn_v2") as? Bool ?? true
+        let d = UserDefaults.standard.bool(forKey: "av_dark_v2")
         let ad = UserDefaults.standard.object(forKey: "av_ad_v1") as? Bool ?? true, pop = UserDefaults.standard.object(forKey: "av_pop_v1") as? Bool ?? true
         let pdf = UserDefaults.standard.bool(forKey: "av_pdf_v1")
-        adaptiveDark = d; showWhatsNew = wn; adBlocker = ad; popUpBlocker = pop; downloadPDFs = pdf
+        adaptiveDark = d; adBlocker = ad; popUpBlocker = pop; downloadPDFs = pdf
         AvAdBlockerEngine.shared.prepare { _ in }
         let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
         let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
         normalTabs = [n0]; privateTabs = [p0]; activeNormalID = n0.id; activePrivateID = p0.id
-        loadData(); wire(n0); wire(p0); bind()
+        loadData()
+        if restoreSession, let archive = AvSession.read() {
+            isMobileMode = archive.mobile
+            normalTabs = archive.pages.map { entry in
+                let tab = AvTab(isPrivate: false, dark: d, mobile: archive.mobile, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
+                tab.restore(entry)
+                return tab
+            }
+            activeNormalID = normalTabs[archive.selected].id
+        }
+        allTabs.forEach { wire($0) }
+        bind()
+        let center = NotificationCenter.default
+        center.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.saveSession() }.store(in: &lifecycle)
+        center.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in self?.trim(urgent: true) }.store(in: &lifecycle)
+    }
+
+    private func scheduleSave() {
+        guard restoreSession else { return }
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveSession() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+    }
+
+    private func saveSession() {
+        guard restoreSession, let index = normalTabs.firstIndex(where: { $0.id == activeNormalID }) else { return }
+        AvSession(pages: normalTabs.map { $0.page }, selected: index, mobile: isMobileMode).save()
+    }
+
+    private func trim(urgent: Bool) {
+        let current = activeTab
+        let ordered = allTabs.sorted { $0.lastUsed > $1.lastUsed }
+        for tab in ordered.dropFirst(urgent ? 0 : 12) where tab !== current {
+            tab.snapshot = nil
+        }
+        guard suspendTabs, dl.activeCount == 0, pendingDL == nil else { return }
+        let inactive = ordered.filter { !$0.isPrivate && $0 !== current && !$0.isStartPage && $0.resident != nil }
+        for tab in inactive.dropFirst(urgent ? 0 : 3) {
+            tab.suspendIfIdle { [weak self, weak tab] in
+                guard let self, let tab else { return false }
+                return self.suspendTabs && self.activeTab !== tab && self.dl.activeCount == 0 && self.pendingDL == nil
+            }
+        }
     }
     func showToast(_ msg: String) {
         toastWork?.cancel()
@@ -1695,10 +2141,17 @@ final class AvBrowserStore: ObservableObject {
         toastWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: w)
     }
     private func bind() {
+        activeTab.activate()
         dl.activeWebView = activeTab.webView
+        scheduleSave()
+        trimWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.trim(urgent: false) }
+        trimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
         activeObs = activeTab.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.objectWillChange.send() }
     }
     private func wire(_ t: AvTab) {
+        if !t.isPrivate { t.sessionChanged = { [weak self] in self?.scheduleSave() } }
         if !t.isPrivate { t.onHistory = { [weak self] ti, u in DispatchQueue.main.async { self?.recordHistory(ti, u) } } }
         t.onOpenPicker = { [weak self] in DispatchQueue.main.async { self?.showVideoPicker = true } }
         t.onBlockedAd = { [weak self] in DispatchQueue.main.async { self?.blockedAds += 1 } }
@@ -1713,7 +2166,7 @@ final class AvBrowserStore: ObservableObject {
         wire(t); if p { privateTabs.append(t); activePrivateID = t.id } else { normalTabs.append(t); activeNormalID = t.id }; bind(); return t
     }
     func close(_ t: AvTab) {
-        if !t.isStartPage && !t.urlString.isEmpty {
+        if !t.isPrivate && !t.isStartPage && !t.urlString.isEmpty {
             let entry = AvClosedTabSnapshot(
                 title: t.title.isEmpty ? t.displayHost : t.title,
                 url: t.urlString,
@@ -1765,10 +2218,10 @@ final class AvBrowserStore: ObservableObject {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         favorites.append(.init(title: t.isEmpty ? u : t, url: u, colorHex: pal[favorites.count % pal.count]))
     }
-    func addRead(_ t: String, _ u: String) { guard !u.isEmpty else { return }; readingList.removeAll { $0.url == u }; readingList.insert(.init(title: t.isEmpty ? u : t, url: u, addedDate: Date()), at: 0) }
-    func recordHistory(_ t: String, _ u: String) { guard !u.isEmpty, u != "about:blank", history.first?.url != u else { return }; history.insert(.init(title: t, url: u, date: Date()), at: 0); if history.count > 200 { history = Array(history.prefix(200)) } }
+    func addRead(_ t: String, _ u: String) { guard !u.isEmpty else { return }; readingList = [AvReadingItem(title: t.isEmpty ? u : t, url: u, addedDate: Date())] + readingList.filter { $0.url != u } }
+    func recordHistory(_ t: String, _ u: String) { guard !u.isEmpty, u != "about:blank", history.first?.url != u else { return }; history = [AvHistoryEntry(title: t, url: u, date: Date())] + Array(history.prefix(199)) }
     private func loadData() {
-        if let d = UserDefaults.standard.data(forKey: "av_fav_v2"), let v = try? JSONDecoder().decode([AvFavorite].self, from: d), !v.isEmpty { favorites = v }
+        if let d = UserDefaults.standard.data(forKey: "av_fav_v2"), let v = try? JSONDecoder().decode([AvFavorite].self, from: d) { favorites = v }
         else { favorites = [.init(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"), .init(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"), .init(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"), .init(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"), .init(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"), .init(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"), .init(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"), .init(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")] }
         if let d = UserDefaults.standard.data(forKey: "av_hist_v2"), let v = try? JSONDecoder().decode([AvHistoryEntry].self, from: d) { history = v }
         if let d = UserDefaults.standard.data(forKey: "av_read_v2"), let v = try? JSONDecoder().decode([AvReadingItem].self, from: d) { readingList = v }
@@ -1890,116 +2343,9 @@ private struct AvQuickLookSheet: UIViewControllerRepresentable {
         @objc func close() { nav?.dismiss(animated: true) }
     }
 }
-#if canImport(VLCKitSPM)
-private final class AvVLCModel: ObservableObject {
-    let player = VLCMediaPlayer()
-    @Published var isPlaying = false
-    @Published var isBuffering = true
-    @Published var hasError = false
-    @Published var position: Double = 0
-    @Published var currentText = "00:00"
-    @Published var totalText = "--:--"
-    @Published var rate: Float = 1.0
-    private var timer: AnyCancellable?
-    private var isScrubbing = false
-    private var started = false
-
-    func start(url: URL, drawable: UIView) {
-        guard !started else { return }
-        started = true
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        player.drawable = drawable
-        player.media = VLCMedia(url: url)
-        player.play()
-        timer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.tick() }
-    }
-    private func tick() {
-        let st = player.state
-        isPlaying = player.isPlaying
-        isBuffering = (st == .opening || st == .buffering)
-        hasError = (st == .error)
-        if !isScrubbing { position = Double(max(0, min(1, player.position))) }
-        let ct: VLCTime? = player.time
-        if let s = ct?.stringValue, !s.isEmpty { currentText = s }
-        let len: VLCTime? = player.media?.length
-        if let l = len?.stringValue, !l.isEmpty, l != "--:--" { totalText = l }
-    }
-    func togglePlay() { if player.isPlaying { player.pause() } else { player.play() }; isPlaying = player.isPlaying }
-    func skip(_ sec: Int32) { if sec >= 0 { player.jumpForward(sec) } else { player.jumpBackward(-sec) } }
-    func setScrubbing(_ active: Bool) { isScrubbing = active; if !active { player.position = Float(max(0, min(1, position))) } }
-    func cycleRate() {
-        let r: [Float] = [1.0, 1.25, 1.5, 2.0]
-        let n = r.firstIndex(of: rate).map { r[($0 + 1) % r.count] } ?? 1.0
-        rate = n; player.rate = n
-    }
-    func stop() { timer?.cancel(); timer = nil; player.stop(); player.drawable = nil }
-}
-
-private struct AvVLCDrawable: UIViewRepresentable {
-    let model: AvVLCModel
-    let url: URL
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView(); v.backgroundColor = .black
-        DispatchQueue.main.async { model.start(url: url, drawable: v) }
-        return v
-    }
-    func updateUIView(_ uiView: UIView, context: Context) {}
-}
-
-private struct AvVLCPlayerView: View {
-    let url: URL
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var model = AvVLCModel()
-    @State private var showControls = true
-    @State private var shareItem: AvExportURL?
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            AvVLCDrawable(model: model, url: url).ignoresSafeArea().contentShape(Rectangle())
-                .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() } }
-            if model.isBuffering && !model.hasError { ProgressView().tint(.white).scaleEffect(1.3) }
-            if model.hasError {
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundColor(.orange)
-                    Text("Could not decode this video.").font(.headline).foregroundColor(.white)
-                    Button("Share / Open Externally") { shareItem = AvExportURL(url: url) }.buttonStyle(.borderedProminent)
-                }.padding()
-            }
-            if showControls {
-                VStack {
-                    HStack(spacing: 10) {
-                        Button { dismiss() } label: { Image(systemName: "xmark").font(.headline).foregroundColor(.white).frame(width: 40, height: 40).background(Circle().fill(.black.opacity(0.55))) }
-                        Text(url.lastPathComponent).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1)
-                        Spacer()
-                        Button { model.cycleRate() } label: { Text(String(format: "%.2gx", model.rate)).font(.caption.bold()).foregroundColor(.white).padding(.horizontal, 10).padding(.vertical, 6).background(Capsule().fill(.black.opacity(0.55))) }
-                        Button { shareItem = AvExportURL(url: url) } label: { Image(systemName: "square.and.arrow.up").font(.subheadline.bold()).foregroundColor(.white).frame(width: 36, height: 36).background(Circle().fill(.black.opacity(0.55))) }
-                    }.padding()
-                    Spacer()
-                    VStack(spacing: 10) {
-                        HStack(spacing: 36) {
-                            Button { model.skip(-10) } label: { Image(systemName: "gobackward.10").font(.title).foregroundColor(.white) }
-                            Button { model.togglePlay() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.largeTitle).foregroundColor(.white) }
-                            Button { model.skip(10) } label: { Image(systemName: "goforward.10").font(.title).foregroundColor(.white) }
-                        }
-                        HStack(spacing: 10) {
-                            Text(model.currentText).font(.caption2.monospacedDigit()).foregroundColor(.white)
-                            Slider(value: $model.position, in: 0...1, onEditingChanged: { model.setScrubbing($0) }).tint(.blue)
-                            Text(model.totalText).font(.caption2.monospacedDigit()).foregroundColor(.white)
-                        }
-                    }.padding().background(LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom))
-                }
-            }
-        }
-        .onDisappear { model.stop() }
-        .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
-    }
-}
-#endif
-
 private struct AvAVPlayerSheet: UIViewControllerRepresentable {
     let url: URL
+    let startAt: Double
     final class Coord { var srv: AvLocalTSServer?; deinit { srv?.stop() } }
     func makeCoordinator() -> Coord { Coord() }
     func makeUIViewController(context: Context) -> AVPlayerViewController {
@@ -2008,7 +2354,12 @@ private struct AvAVPlayerSheet: UIViewControllerRepresentable {
         if AvMediaValidator.inspectFile(url) == .mpegTS || url.pathExtension.lowercased() == "ts" {
             let s = AvLocalTSServer(); if let hls = s.start(for: url) { context.coordinator.srv = s; playURL = hls }
         }
-        let pl = AVPlayer(url: playURL); vc.player = pl; pl.play(); return vc
+        let pl = AVPlayer(url: playURL)
+        vc.allowsPictureInPicturePlayback = true
+        vc.player = pl
+        if startAt > 0 { pl.seek(to: CMTime(seconds: startAt, preferredTimescale: 600)) }
+        pl.play()
+        return vc
     }
     func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {}
     static func dismantleUIViewController(_ vc: AVPlayerViewController, coordinator: Coord) { vc.player?.pause(); vc.player = nil; coordinator.srv?.stop(); coordinator.srv = nil }
@@ -2016,41 +2367,43 @@ private struct AvAVPlayerSheet: UIViewControllerRepresentable {
 
 private struct AvPlayerRouterSheet: View {
     let url: URL
+    let playlist: [URL]
+    @State private var selected: URL?
+    @State private var nativeTime: Double?
     @Environment(\.dismiss) private var dismiss
-    @State private var shareItem: AvExportURL?
 
     var body: some View {
-        Group {
-            if AvFile.needsVLC(url) {
-                #if canImport(VLCKitSPM)
-                AvVLCPlayerView(url: url)
-                #else
-                NavigationStack {
-                    VStack(spacing: 14) {
-                        Image(systemName: "film").font(.largeTitle).foregroundColor(.orange)
-                        Text("MKV Player Package Missing").font(.headline)
-                        Text("Add VLCKitSPM to project.yml and rebuild to play .\(url.pathExtension.lowercased()) files.").font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-                        Button("Share / Open in VLC") { shareItem = AvExportURL(url: url) }.buttonStyle(.borderedProminent)
-                    }.padding()
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-                    .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
-                }
-                #endif
-            } else {
-                AvAVPlayerSheet(url: url)
+        let file = selected ?? url
+        if let nativeTime {
+            ZStack(alignment: .topTrailing) {
+                AvAVPlayerSheet(url: file, startAt: nativeTime).ignoresSafeArea()
+                Button("Done") { dismiss() }.buttonStyle(.borderedProminent).padding()
             }
+        } else {
+            AvCinema(url: file, native: AvFile.needsVLC(file) ? nil : { seconds in nativeTime = seconds }, next: {
+                if let index = playlist.firstIndex(of: file), playlist.indices.contains(index + 1) {
+                    selected = playlist[index + 1]
+                } else { dismiss() }
+            }).id(file)
         }
     }
 }
 
-// MARK: - Sheets
-
 private struct AvSettingsSheet: View {
+    @State private var confirmingClear = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var vm: AvBrowserStore
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("Restore Normal Tabs on Launch", isOn: $vm.restoreSession)
+                    Toggle("Suspend Inactive Tabs", isOn: $vm.suspendTabs)
+                } header: {
+                    Text("Tabs")
+                } footer: {
+                    Text("Private tabs are never saved. Suspended pages reload when opened and may lose unsaved changes or back and forward history.")
+                }
                 Section("Ad & Pop-Up Protection") {
                     Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker (All Sites & YouTube)", systemImage: "shield.lefthalf.filled") }
                     Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker (Allows Downloads)", systemImage: "hand.raised.fill") }
@@ -2073,7 +2426,12 @@ private struct AvSettingsSheet: View {
                     }
                 }
                 Section {
-                    Button(role: .destructive) { vm.history.removeAll() } label: { Label("Clear Browsing History", systemImage: "trash") }
+                    Button(role: .destructive) { confirmingClear = true } label: { Label("Clear Browsing History", systemImage: "trash") }
+                        .disabled(vm.history.isEmpty)
+                        .confirmationDialog("Clear all browsing history?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                            Button("Clear All History", role: .destructive) { vm.history.removeAll() }
+                            Button("Cancel", role: .cancel) {}
+                        }
                     Button { vm.blockedAds = 0; vm.blockedPopups = 0 } label: { Label("Reset Blocked Counters", systemImage: "arrow.counterclockwise") }
                 }
             }
@@ -2196,36 +2554,91 @@ private struct AvDownloadsSheet: View {
     @State private var qlItem: AvExportURL?
     @State private var shareItem: AvExportURL?
 
-    private var shown: [AvDownloadItem] { filter == .all ? dl.items : dl.items.filter { $0.category == filter } }
+    @State private var query = ""
+    @State private var scope = "All"
+    @State private var order = "Newest"
+    @State private var adding = false
+    @State private var removing: [AvDownloadItem] = []
+
+    private var shown: [AvDownloadItem] {
+        let result = dl.items.filter { item in
+            guard filter == .all || item.category == filter else { return false }
+            guard query.isEmpty || item.title.localizedCaseInsensitiveContains(query) || item.localFileName.localizedCaseInsensitiveContains(query) else { return false }
+            switch scope {
+            case "Finished": return item.status == .completed
+            case "Failed": return [.failed, .cancelled].contains(item.status)
+            case "Active": return ![.completed, .failed, .cancelled].contains(item.status)
+            default: return true
+            }
+        }
+        return result.sorted {
+            switch order {
+            case "Name": return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            case "Size": return $0.totalBytes > $1.totalBytes
+            default: return $0.createdAt > $1.createdAt
+            }
+        }
+    }
+
+    private var tools: some View {
+        Menu {
+            Picker("Category", selection: $filter) {
+                ForEach(AvCategory.allCases) { cat in Label(cat.rawValue, systemImage: cat.icon).tag(cat) }
+            }
+            Picker("Sort by", selection: $order) {
+                ForEach(["Newest","Name","Size"], id: \.self) { Text($0) }
+            }
+            Section("App-managed transfers") {
+                Toggle("Wi-Fi only", isOn: $dl.wifiOnly)
+                Picker("Simultaneous downloads", selection: $dl.limit) {
+                    ForEach(1...6, id: \.self) { Text(String($0)).tag($0) }
+                }
+            }
+            Section("Matching downloads") {
+                Button("Pause all") {
+                    for item in shown where [.queued,.downloading,.waitingForNetwork].contains(item.status) && item.engine != .localBlob { dl.pause(item.id) }
+                }
+                Button("Resume all") {
+                    for item in shown where [.paused,.failed].contains(item.status) { dl.resume(item.id) }
+                }
+                Button("Delete matching files", role: .destructive) { removing = shown }.disabled(shown.isEmpty)
+            }
+        } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("Download options") }
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(AvCategory.allCases) { cat in
-                            Button { filter = cat } label: {
-                                Label(cat.rawValue, systemImage: cat.icon).font(.caption.bold())
-                                    .padding(.horizontal, 12).padding(.vertical, 7)
-                                    .background(Capsule().fill(filter == cat ? Color.blue : Color.secondary.opacity(0.2))).foregroundColor(.white)
-                            }
-                        }
-                    }.padding(.horizontal).padding(.vertical, 8)
-                }
-                List {
-                    if !dl.isOnline { Label("Offline — downloads auto-resume when online.", systemImage: "wifi.slash").font(.caption).foregroundColor(.orange) }
-                    if shown.isEmpty {
-                        VStack(spacing: 8) { Image(systemName: "arrow.down.circle").font(.largeTitle).foregroundColor(.secondary); Text("No Downloads Here").font(.headline) }
-                            .frame(maxWidth: .infinity).padding(.vertical, 32).listRowBackground(Color.clear)
-                    } else {
-                        ForEach(shown) { item in itemRow(item).swipeActions { Button(role: .destructive) { dl.delete(item) } label: { Label("Delete", systemImage: "trash") } } }
+            List {
+                AvTransferStats(items: dl.items)
+                Picker("Status", selection: $scope) {
+                    ForEach(["All","Active","Finished","Failed"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                if filter != .all { Button("Clear filter · " + filter.rawValue) { filter = .all } }
+                if dl.wifiOnly { Label("Wi-Fi only for app-managed transfers. WebKit downloads use system settings.", systemImage: "wifi").font(.caption) }
+                if !dl.isOnline { Label("Offline · waiting for network", systemImage: "wifi.slash") }
+                if shown.isEmpty { Text("No matching downloads").foregroundColor(.secondary) }
+                ForEach(shown) { item in
+                    itemRow(item).swipeActions {
+                        Button(role: .destructive) { removing = [item] } label: { Label("Delete", systemImage: "trash") }
                     }
                 }
             }
-            .navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle("Downloads").searchable(text: $query, prompt: "Search downloads")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { adding = true } label: { Image(systemName: "plus").accessibilityLabel("New download") }
+                    tools
+                }
+            }
+            .tint(.teal)
+            .confirmationDialog("Delete \(removing.count) downloads and their files?", isPresented: Binding(get: { !removing.isEmpty }, set: { if !$0 { removing = [] } }), titleVisibility: .visible, presenting: removing) { files in
+                Button("Delete", role: .destructive) { for file in files { dl.delete(file) } }
+                Button("Cancel", role: .cancel) {}
+            }
+            .sheet(isPresented: $adding) { AvNewTransfer(dl: dl) }
             .sheet(item: $expItem) { AvExportPicker(url: $0.url) }
-            .sheet(item: $playItem) { AvPlayerRouterSheet(url: $0.url) }
+            .fullScreenCover(item: $playItem) { AvPlayerRouterSheet(url: $0.url, playlist: dl.videoPlaylist) }
             .sheet(item: $qlItem) { AvQuickLookSheet(url: $0.url) }
             .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
         }
@@ -2233,7 +2646,9 @@ private struct AvDownloadsSheet: View {
     private func itemRow(_ item: AvDownloadItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: item.category.icon).font(.title3).foregroundColor(.blue).frame(width: 28)
+                if item.category == .video && item.status == .completed {
+                    AvVideoThumb(url: dl.fileURL(for: item))
+                } else { Image(systemName: item.category.icon).font(.title3).foregroundColor(.teal).frame(width: 28) }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.headline).lineLimit(2)
                     Text("\(item.qualityLabel) • \(item.createdAt.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundColor(.secondary)
@@ -2246,7 +2661,7 @@ private struct AvDownloadsSheet: View {
                     Text(avFmtSizeLine(item)).font(.caption2.monospacedDigit()).foregroundColor(.secondary).lineLimit(1)
                     Spacer()
                     if item.status == .downloading {
-                        Text(avFmtSpeedLine(item)).font(.caption2.bold().monospacedDigit()).foregroundColor(.blue)
+                        Text(avFmtSpeedLine(item) + item.eta).font(.caption2.bold().monospacedDigit()).foregroundColor(.blue)
                     }
                 }
                 if let note = item.statusNote, !note.isEmpty {
@@ -2258,6 +2673,11 @@ private struct AvDownloadsSheet: View {
                         Button(role: .destructive) { dl.cancel(item.id) } label: { Label("Cancel", systemImage: "xmark").font(.caption.bold()) }.buttonStyle(.bordered)
                     }
                 }
+            } else if item.status == .queued {
+                HStack {
+                    Button("Move to front") { dl.prioritize(item.id) }
+                    Button("Pause") { dl.pause(item.id) }
+                }.buttonStyle(.bordered)
             } else if [.paused,.waitingForNetwork,.failed,.cancelled].contains(item.status) {
                 if item.progress > 0 { ProgressView(value: item.progress).tint(.orange) }
                 if let n = item.statusNote { Text(n).font(.caption).foregroundColor(.orange) }
@@ -2289,6 +2709,7 @@ private struct AvDownloadsSheet: View {
     }
     @ViewBuilder private func statusBadge(_ item: AvDownloadItem) -> some View {
         switch item.status {
+        case .queued: Text("Queued").font(.caption.bold()).foregroundColor(.teal)
         case .downloading: Text("\(Int(item.progress * 100))%").font(.caption.bold()).foregroundColor(.blue)
         case .converting: Text("Compressing").font(.caption.bold()).foregroundColor(.green)
         case .paused: Image(systemName: "pause.circle.fill").foregroundColor(.orange)
@@ -2367,7 +2788,6 @@ private func avRenderStartPageSnapshot(
         fullSize: fullSize,
         topInset: topInset,
         isPrivate: vm.isPrivate,
-        showWhatsNew: vm.showWhatsNew,
         showAllFavs: vm.showAllFavs,
         favorites: vm.favorites,
         section: vm.startSection,
@@ -2376,7 +2796,7 @@ private func avRenderStartPageSnapshot(
         downloadsCount: dlCount
     )
     let renderer = ImageRenderer(content: view)
-    renderer.scale = UIScreen.main.scale
+    renderer.scale = 1
     return renderer.uiImage
 }
 
@@ -2401,7 +2821,6 @@ private struct AvTabPreviewSurface: View {
                     fullSize: fullSize,
                     topInset: topInset,
                     isPrivate: isPrivate,
-                    showWhatsNew: vm.showWhatsNew,
                     showAllFavs: vm.showAllFavs,
                     favorites: vm.favorites,
                     section: vm.startSection,
@@ -2502,7 +2921,6 @@ private struct AvTabMorphCard: View {
                         fullSize: fullSize,
                         topInset: topInset,
                         isPrivate: tab.isPrivate,
-                        showWhatsNew: vm.showWhatsNew,
                         showAllFavs: vm.showAllFavs,
                         favorites: vm.favorites,
                         section: vm.startSection,
@@ -2699,7 +3117,7 @@ private struct AvTabSwitcher: View {
                 }
 
                 // Undo Closed Tab Toast
-                if let info = undoInfo {
+                if !vm.isPrivate, let info = undoInfo {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.uturn.backward.circle.fill")
                             .font(.caption.bold())
@@ -2740,7 +3158,7 @@ private struct AvTabSwitcher: View {
                     }
                     .contextMenu {
                         Button { onNewTab() } label: { Label("New Tab", systemImage: "plus") }
-                        if !vm.recentlyClosed.isEmpty {
+                        if !vm.isPrivate && !vm.recentlyClosed.isEmpty {
                             Section("Recently Closed Tabs") {
                                 ForEach(vm.recentlyClosed.prefix(6)) { closed in
                                     Button { onReopenClosed(closed) } label: {
@@ -2930,7 +3348,7 @@ private struct AvTabSwitcher: View {
 
     private func closeCard(_ t: AvTab) {
         avHaptic(.light)
-        let saved: AvClosedTabSnapshot? = (!t.isStartPage && !t.urlString.isEmpty)
+        let saved: AvClosedTabSnapshot? = (!t.isPrivate && !t.isStartPage && !t.urlString.isEmpty)
             ? AvClosedTabSnapshot(title: t.title, url: t.urlString, isPrivate: t.isPrivate, isStartPage: false)
             : nil
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -2979,13 +3397,15 @@ private final class AvFaviconCache {
     func cachedImage(for siteURL: String) -> UIImage? {
         guard let url = Self.faviconURL(for: siteURL) else { return nil }
         let key = url.absoluteString as NSString
-        if let hit = mem.object(forKey: key) { return hit }
-        let f = fileURL(for: url.absoluteString)
-        if let data = try? Data(contentsOf: f), let img = UIImage(data: data) {
-            mem.setObject(img, forKey: key)
-            return img
-        }
-        return nil
+        return mem.object(forKey: key)
+    }
+
+    private func finish(_ key: String, image: UIImage?) {
+        if let image { mem.setObject(image, forKey: key as NSString) }
+        lock.lock()
+        let callbacks = inFlight.removeValue(forKey: key) ?? []
+        lock.unlock()
+        DispatchQueue.main.async { callbacks.forEach { $0(image) } }
     }
 
     func load(for siteURL: String, completion: @escaping (UIImage?) -> Void) {
@@ -3007,26 +3427,35 @@ private final class AvFaviconCache {
         inFlight[key] = [completion]
         lock.unlock()
 
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let self = self else { return }
-            let img = data.flatMap { UIImage(data: $0) }
-            if let img = img, let png = img.pngData() {
-                self.mem.setObject(img, forKey: key as NSString)
-                try? png.write(to: self.fileURL(for: key))
+        DispatchQueue.global(qos: .utility).async {
+            let file = self.fileURL(for: key)
+            if let data = try? Data(contentsOf: file), let image = UIImage(data: data) {
+                self.finish(key, image: image)
+                return
             }
-            self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
-            self.lock.unlock()
-            DispatchQueue.main.async { callbacks.forEach { $0(img) } }
-        }.resume()
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                let image = data.flatMap { UIImage(data: $0) }
+                if image != nil { try? data?.write(to: file, options: .atomic) }
+                self.finish(key, image: image)
+            }.resume()
+        }
     }
 
     func prefetch(favorites: [AvFavorite]) {
-        for fav in favorites { load(for: fav.url) { _ in } }
+        for fav in favorites.prefix(8) { load(for: fav.url) { _ in } }
     }
 }
 
 private struct AvWallpaperCanvas: View {
+    let size: CGSize
+    let priv: Bool
+    var body: some View {
+        if priv { AvPrivateBackdrop(size: size, priv: true) }
+        else { AvHomeBackdrop().frame(width: max(1, size.width), height: max(1, size.height)) }
+    }
+}
+
+private struct AvPrivateBackdrop: View {
     let size: CGSize
     let priv: Bool
 
@@ -3113,10 +3542,10 @@ private struct AvFavTile: View {
 }
 
 private struct AvStartPageSnapshotView: View {
+    @AppStorage("home.columns") private var columns = 4
     let fullSize: CGSize
     let topInset: CGFloat
     let isPrivate: Bool
-    let showWhatsNew: Bool
     let showAllFavs: Bool
     let favorites: [AvFavorite]
     let section: AvStartSection
@@ -3132,46 +3561,7 @@ private struct AvStartPageSnapshotView: View {
 
                 switch section {
                 case .favorites:
-                    if showWhatsNew {
-                        ZStack(alignment: .topTrailing) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("What's New in Browser")
-                                    .font(.title3.bold())
-                                    .foregroundColor(.white)
-                                    .frame(maxWidth: .infinity)
-                                HStack(alignment: .top, spacing: 12) {
-                                    Image(systemName: "circle.lefthalf.filled")
-                                        .font(.title2)
-                                        .foregroundColor(.blue)
-                                        .frame(width: 38, height: 38)
-                                        .background(Circle().fill(Color.blue.opacity(0.25)))
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("Adaptive Dark Mode")
-                                            .font(.headline)
-                                            .foregroundColor(.white)
-                                        Text("Apply a dark theme to light websites automatically.")
-                                            .font(.subheadline)
-                                            .foregroundColor(.white.opacity(0.75))
-                                    }
-                                    Spacer()
-                                }
-                            }
-                            .padding(18)
-                            .background(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .fill(Color.black.opacity(0.38))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.2), lineWidth: 0.8)
-                            )
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.black.opacity(0.7), .white.opacity(0.75))
-                                .padding(12)
-                        }
-                    }
-
+                    AvHomeTitle(priv: isPrivate)
                     HStack {
                         Text(isPrivate ? "Private Favorites" : "Favorites")
                             .font(.title2.bold())
@@ -3189,12 +3579,12 @@ private struct AvStartPageSnapshotView: View {
                     }
 
                     LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4),
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns),
                         spacing: 18
                     ) {
-                        ForEach(showAllFavs ? favorites : Array(favorites.prefix(8))) { item in
+                        ForEach(showAllFavs ? favorites : Array(favorites.prefix(columns * 2))) { item in
                             VStack(spacing: 7) {
-                                AvFavTile(item: item, forSnapshot: true)
+                                AvFavTile(item: item, size: columns == 5 ? 48 : (columns == 4 ? 60 : 68), forSnapshot: true)
                                 Text(item.title)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundColor(.white)
@@ -3242,17 +3632,34 @@ private struct AvStartPageSnapshotView: View {
     }
 }
 
+private struct AvHomeTitle: View {
+    let priv: Bool
+    var body: some View {
+        Label(priv ? "Private" : "Avenger", systemImage: priv ? "eyeglasses" : "mountain.2.fill")
+            .font(.system(size: 30, weight: .bold, design: .rounded))
+            .foregroundColor(.white).shadow(radius: 6)
+            .frame(maxWidth: .infinity).padding(.vertical, 10)
+    }
+}
+
 private struct AvStartPage: View {
+    @AppStorage("home.columns") private var columns = 4
+    @AppStorage("home.clock") private var clock = false
+    @AppStorage("home.recent") private var recent = true
+    @AppStorage("home.downloads") private var downloads = false
+    @State private var customizing = false
+    @State private var deleting: AvDownloadItem?
     @ObservedObject var vm: AvBrowserStore
     @ObservedObject var dl: AvDownloadManager
     var chromeOpacity: Double = 1.0
+    var openTransfers: () -> Void
+    var barAtTop: Bool = false
     var onOpen: (String) -> Void
     var onAddFav: () -> Void
     var onSettings: () -> Void
     var onExport: (URL) -> Void
     var onPlay: (URL) -> Void
     var onPreview: (URL) -> Void
-    @State private var histSearch = ""
 
     var body: some View {
         ZStack {
@@ -3287,7 +3694,7 @@ private struct AvStartPage: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.top, barAtTop ? 116 : 10)
                 .padding(.bottom, 14)
                 .opacity(chromeOpacity)
 
@@ -3302,47 +3709,43 @@ private struct AvStartPage: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 110)
+                    .padding(.bottom, barAtTop ? 24 : 132)
                 }
             }
         }
+        .confirmationDialog("Delete this download and its file?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { item in
+            Button("Delete", role: .destructive) { dl.delete(item) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $customizing) { AvCustomize() }
         .onAppear { AvFaviconCache.shared.prefetch(favorites: vm.favorites) }
         .onChange(of: vm.favorites.map(\.url)) { _ in AvFaviconCache.shared.prefetch(favorites: vm.favorites) }
     }
 
     private var favView: some View {
         VStack(alignment: .leading, spacing: 20) {
-            if vm.showWhatsNew {
-                ZStack(alignment: .topTrailing) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("What's New in Browser").font(.title3.bold()).foregroundColor(.white).frame(maxWidth: .infinity)
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "circle.lefthalf.filled").font(.title2).foregroundColor(.blue).frame(width: 38, height: 38).background(Circle().fill(Color.blue.opacity(0.25)))
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack { Text("Adaptive Dark Mode").font(.headline).foregroundColor(.white); Spacer(); Toggle("", isOn: $vm.adaptiveDark).labelsHidden().tint(.blue) }
-                                Text("Apply a dark theme to light websites automatically.").font(.subheadline).foregroundColor(.white.opacity(0.75))
-                            }
-                        }
-                    }
-                    .padding(18)
-                    .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.ultraThinMaterial).overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.black.opacity(0.28))))
-                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.2), lineWidth: 0.8))
-                    Button { withAnimation { vm.showWhatsNew = false } } label: { Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.black.opacity(0.7), .white.opacity(0.75)) }.padding(12)
+            AvHomeTitle(priv: vm.isPrivate)
+            if clock {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(context.date, style: .time).font(.largeTitle.bold()).monospacedDigit()
+                        .foregroundColor(.white).frame(maxWidth: .infinity)
                 }
             }
             HStack {
                 Text(vm.isPrivate ? "Private Favorites" : "Favorites").font(.title2.bold()).foregroundColor(.white)
                 Spacer()
                 Button(action: onAddFav) { Image(systemName: "plus.circle.fill").font(.system(size: 18)).foregroundColor(.white.opacity(0.85)) }.padding(.trailing, 8)
+                if vm.favorites.count > columns * 2 {
                 Button { withAnimation { vm.showAllFavs.toggle() } } label: {
                     HStack(spacing: 4) { Text(vm.showAllFavs ? "Show Less" : "Show More").font(.subheadline.bold()); Image(systemName: vm.showAllFavs ? "chevron.down" : "chevron.right").font(.caption.bold()) }.foregroundColor(.white.opacity(0.92))
                 }
+                }
             }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 18) {
-                ForEach(vm.showAllFavs ? vm.favorites : Array(vm.favorites.prefix(8))) { item in
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 18) {
+                ForEach(vm.showAllFavs ? vm.favorites : Array(vm.favorites.prefix(columns * 2))) { item in
                     Button { onOpen(item.url) } label: {
                         VStack(spacing: 7) {
-                            AvFavTile(item: item)
+                            AvFavTile(item: item, size: columns == 5 ? 48 : (columns == 4 ? 60 : 68))
                             Text(item.title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(height: 32, alignment: .top)
                         }
                     }
@@ -3352,61 +3755,86 @@ private struct AvStartPage: View {
                     }
                 }
             }
+            if recent && !vm.isPrivate { recentCards }
+            if downloads && !vm.isPrivate {
+                Button(action: openTransfers) {
+                    HStack {
+                        Label("Downloads", systemImage: "arrow.down.circle")
+                        Spacer()
+                        Text("\(dl.activeCount) active · \(dl.items.count) total").font(.subheadline)
+                        Image(systemName: "chevron.right")
+                    }.padding().background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 18))
+                }
+            }
+            Button { customizing = true } label: {
+                Label("Customize", systemImage: "slider.horizontal.3").font(.subheadline.bold())
+                    .padding(.horizontal, 18).frame(height: 44).avCapsule(true)
+            }.frame(maxWidth: .infinity)
+        }.foregroundColor(.white)
+    }
+
+    @ViewBuilder private var recentCards: some View {
+        let tabs = vm.normalTabs.filter { !$0.isStartPage && !$0.urlString.isEmpty }
+            .sorted { $0.lastUsed > $1.lastUsed }.prefix(4)
+        if !tabs.isEmpty {
+            Text("Continue Browsing").font(.title3.bold())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(tabs) { tab in
+                        Button { vm.select(tab) } label: {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ZStack {
+                                    Color.white.opacity(0.12)
+                                    if let image = tab.snapshot {
+                                        Image(uiImage: image).resizable().scaledToFill()
+                                            .frame(width: 156, height: 88, alignment: .top).clipped()
+                                    } else { Image(systemName: "globe").font(.largeTitle) }
+                                }.frame(width: 156, height: 88)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(tab.title).font(.subheadline.bold())
+                                    Text(tab.displayHost).font(.caption).opacity(0.8)
+                                }.lineLimit(1).padding(10)
+                            }.frame(width: 156, alignment: .leading).background(Color.black.opacity(0.38))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                    }
+                }
+            }
         }
     }
+
     private var bookmarksView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack { Text("Bookmarks").font(.title2.bold()).foregroundColor(.white); Spacer(); Button(action: onAddFav) { Label("Add", systemImage: "plus").font(.subheadline.bold()).foregroundColor(.white).padding(.horizontal, 12).padding(.vertical, 6).avCapsule() } }
-            box {
-                if vm.favorites.isEmpty { empty("No bookmarks yet.") }
-                else { ForEach(vm.favorites) { item in
-                    HStack(spacing: 12) { AvFavTile(item: item, size: 36); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white); Text(item.url).font(.caption).foregroundColor(.white.opacity(0.65)).lineLimit(1) }; Spacer(); Button { vm.favorites.removeAll { $0.id == item.id } } label: { Image(systemName: "trash").foregroundColor(.white.opacity(0.6)) } }.padding(.vertical, 6).contentShape(Rectangle()).onTapGesture { onOpen(item.url) }
-                    if item.id != vm.favorites.last?.id { Divider().background(.white.opacity(0.15)) }
-                } }
-            }
-        }
+        AvLibraryList(title: "Bookmarks", items: vm.favorites, emptyText: "Add a favorite to see it here.",
+                      onOpen: onOpen, onRemove: { id in vm.favorites.removeAll { $0.id == id } },
+                      onAdd: onAddFav)
     }
+
     private var readingView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Reading List").font(.title2.bold()).foregroundColor(.white)
-            box {
-                if vm.readingList.isEmpty { empty("Save pages from the page menu.") }
-                else { ForEach(vm.readingList) { item in
-                    HStack(spacing: 12) { Image(systemName: "eyeglasses").foregroundColor(.white); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1); Text(item.url).font(.caption).foregroundColor(.white.opacity(0.65)).lineLimit(1) }; Spacer(); Button { vm.readingList.removeAll { $0.id == item.id } } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.55)) } }.padding(.vertical, 6).contentShape(Rectangle()).onTapGesture { onOpen(item.url) }
-                    if item.id != vm.readingList.last?.id { Divider().background(.white.opacity(0.15)) }
-                } }
-            }
-        }
+        AvLibraryList(title: "Reading List", items: vm.readingList, emptyText: "Save pages from the page menu.",
+                      onOpen: onOpen, onRemove: { id in vm.readingList.removeAll { $0.id == id } })
     }
+
     private var historyView: some View {
-        let f = histSearch.isEmpty ? vm.history : vm.history.filter { $0.title.localizedCaseInsensitiveContains(histSearch) || $0.url.localizedCaseInsensitiveContains(histSearch) }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack { Text("History").font(.title2.bold()).foregroundColor(.white); Spacer(); if !vm.history.isEmpty { Button("Clear") { vm.history.removeAll() }.font(.subheadline.bold()).foregroundColor(.red).padding(.horizontal, 12).padding(.vertical, 6).avCapsule() } }
-            HStack { Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.7)); TextField("Search History", text: $histSearch).foregroundColor(.white) }.padding(.horizontal, 14).padding(.vertical, 10).avCapsule(true)
-            box {
-                if f.isEmpty { empty("No history entries.") }
-                else { ForEach(f) { item in
-                    HStack(spacing: 12) { Image(systemName: "clock").foregroundColor(.white.opacity(0.75)); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1); Text("\(item.url) • \(item.date.formatted(date: .abbreviated, time: .shortened))").font(.caption2).foregroundColor(.white.opacity(0.65)).lineLimit(1) }; Spacer() }.padding(.vertical, 6).contentShape(Rectangle()).onTapGesture { onOpen(item.url) }
-                    if item.id != f.last?.id { Divider().background(.white.opacity(0.15)) }
-                } }
-            }
-        }
+        AvLibraryList(title: "History", items: vm.history, emptyText: "No history entries.",
+                      onOpen: onOpen, onRemove: { id in vm.history.removeAll { $0.id == id } },
+                      onClear: { vm.history.removeAll() })
     }
+
     private var downloadsView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Downloads").font(.title2.bold()).foregroundColor(.white)
+            Button(action: openTransfers) { Label("Manage Downloads", systemImage: "arrow.down.circle").font(.title2.bold()).foregroundColor(.white) }
             box {
                 if dl.items.isEmpty { empty("No downloads yet.") }
                 else { ForEach(dl.items) { item in
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack { Image(systemName: item.category.icon).foregroundColor(.white.opacity(0.8)); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1); Text("\(item.qualityLabel) • \(item.totalBytes > 0 ? avFmtBytes(item.totalBytes) : item.status.rawValue.capitalized)").font(.caption).foregroundColor(.white.opacity(0.7)) }; Spacer(); Button { dl.delete(item) } label: { Image(systemName: "trash").foregroundColor(.white.opacity(0.65)) } }
+                        HStack { Image(systemName: item.category.icon).foregroundColor(.white.opacity(0.8)); VStack(alignment: .leading) { Text(item.title).font(.subheadline.bold()).foregroundColor(.white).lineLimit(1); Text("\(item.qualityLabel) • \(item.totalBytes > 0 ? avFmtBytes(item.totalBytes) : item.status.rawValue.capitalized)").font(.caption).foregroundColor(.white.opacity(0.7)) }; Spacer(); Button { deleting = item } label: { Image(systemName: "trash").foregroundColor(.white.opacity(0.65)) } }
                         if [.downloading,.merging,.converting].contains(item.status) {
                             ProgressView(value: item.progress).tint(item.status == .converting ? .green : .blue)
                             HStack {
                                 Text(avFmtSizeLine(item)).font(.caption2.monospacedDigit()).foregroundColor(.white.opacity(0.85))
                                 Spacer()
                                 if item.status == .downloading {
-                                    Text(avFmtSpeedLine(item)).font(.caption2.bold().monospacedDigit()).foregroundColor(.cyan)
+                                    Text(avFmtSpeedLine(item) + item.eta).font(.caption2.bold().monospacedDigit()).foregroundColor(.cyan)
                                 }
                             }
                             if let note = item.statusNote, !note.isEmpty {
@@ -3418,7 +3846,8 @@ private struct AvStartPage: View {
                                     Button("Cancel") { dl.cancel(item.id) }.font(.caption2.bold()).foregroundColor(.red)
                                 }
                             }
-                        } else if [.paused,.waitingForNetwork,.failed].contains(item.status) {
+                        } else if item.status == .queued { Button("Queued · Manage") { openTransfers() }.foregroundColor(.white) }
+                        else if [.paused,.waitingForNetwork,.failed].contains(item.status) {
                             HStack(spacing: 10) {
                                 Button { dl.resume(item.id) } label: { Label("Resume", systemImage: "play.fill").font(.caption.bold()).foregroundColor(.white).padding(.horizontal, 12).padding(.vertical, 6).background(Capsule().fill(.blue)) }
                                 if !item.refererURL.isEmpty { Button { onOpen(item.refererURL) } label: { Label("Refresh", systemImage: "arrow.clockwise").font(.caption.bold()).foregroundColor(.white).padding(.horizontal, 12).padding(.vertical, 6).avCapsule() } }
@@ -3657,7 +4086,7 @@ final class AvSuggestionEngine: ObservableObject {
 
         var searches: [String] = []
         var seen = Set<String>()
-        for entry in history {
+        for entry in (isPrivate ? [] : history) {
             if let sq = Self.extractSearchQuery(from: entry.url) {
                 let key = sq.lowercased()
                 if seen.insert(key).inserted {
@@ -3714,7 +4143,7 @@ final class AvSuggestionEngine: ObservableObject {
 
         let built = buildLocal(
             query: query,
-            history: history,
+            history: isPrivate ? [] : history,
             favorites: favorites,
             openTabs: openTabs,
             activeTabID: activeTabID
@@ -4329,6 +4758,12 @@ private struct AvSuggestionsTray: View {
 // MARK: - Main ContentView
 
 struct ContentView: View {
+    @AppStorage("bar.top") private var topBar = false
+    @AppStorage("bar.theme") private var theme = AvTheme.glass
+    @AppStorage("bar.mode") private var mode = "Auto"
+    @State private var customize = false
+    private var barAtTop: Bool { topBar && !focused && !kb.isVisible }
+    private var ink: Color { theme.darkControls || focused ? .white : .primary }
     @StateObject private var vm: AvBrowserStore
     @StateObject private var dl: AvDownloadManager
     @StateObject private var kb = AvKeyboardObserver()
@@ -4368,7 +4803,6 @@ struct ContentView: View {
 
     private var compactPill: Bool { !vm.activeTab.isStartPage && !focused && (kb.isVisible || vm.activeTab.isScrolledCompact) }
     private var dlCompleteBinding: Binding<Bool> { Binding(get: { dl.promptSaveItem != nil }, set: { if !$0 { dl.promptSaveItem = nil } }) }
-    private var confirmDLBinding: Binding<Bool> { Binding(get: { vm.pendingDL != nil }, set: { if !$0 { vm.pendingDL = nil } }) }
 
     var body: some View {
         GeometryReader { geo in
@@ -4379,6 +4813,8 @@ struct ContentView: View {
                         vm: vm,
                         dl: dl,
                         chromeOpacity: switcherVisible ? 0 : 1,
+                        openTransfers: { showDownloads = true },
+                        barAtTop: barAtTop,
                         onOpen: { openURL($0) },
                         onAddFav: { showAddFav = true },
                         onSettings: { showSettings = true },
@@ -4389,8 +4825,8 @@ struct ContentView: View {
                 } else {
                     ZStack(alignment: .top) {
                         AvWebViewBox(webView: vm.activeTab.webView).ignoresSafeArea(vm.activeTab.isInWebFullscreen ? .all : .keyboard, edges: vm.activeTab.isInWebFullscreen ? .all : .bottom)
-                        if vm.activeTab.isLoading && !vm.activeTab.isInWebFullscreen { ProgressView(value: vm.activeTab.estimatedProgress).progressViewStyle(.linear).tint(.blue) }
                     }
+                    .padding(barAtTop ? .top : .bottom, vm.activeTab.isInWebFullscreen || focused || kb.isVisible ? 0 : (compactPill ? 46 : 110))
                 }
             }
             if isCapturing {
@@ -4400,7 +4836,7 @@ struct ContentView: View {
             }
             if !vm.activeTab.isInWebFullscreen {
                 VStack(spacing: 8) {
-                    Spacer()
+                    if !barAtTop { Spacer() }
                     if !showTabs && focused && suggestions.hasAnyContent {
                         AvSuggestionsTray(
                             engine: suggestions,
@@ -4427,12 +4863,13 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     if compactPill {
-                        Button { vm.activeTab.isScrolledCompact = false; addr = vm.activeTab.urlString; withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { focused = true } } label: {
-                            Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).lineLimit(1).padding(.horizontal, 18).frame(height: 36).avCapsule(true)
+                        Button { vm.activeTab.isScrolledCompact = false; if kb.isVisible { focused = true; addr = vm.activeTab.urlString } } label: {
+                            Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(ink).lineLimit(1).padding(.horizontal, 18).frame(height: 36).background { theme.surface.clipShape(Capsule()) }.shadow(radius: 4)
                         }.buttonStyle(.plain).padding(.bottom, 10)
                     } else {
-                        bottomBar.padding(.horizontal, 14).padding(.bottom, 8)
+                        bottomBar.padding(.horizontal, 14).padding(.vertical, 5)
                     }
+                    if barAtTop { Spacer() }
                 }
                 .opacity(switcherVisible ? 0 : 1)
                 .allowsHitTesting(!showTabs)
@@ -4492,7 +4929,8 @@ struct ContentView: View {
 
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(mode == "Auto" ? nil : (mode == "Light" ? .light : .dark))
+        .sheet(isPresented: $customize) { AvCustomize() }
         .onChange(of: focused) { isOn in
             if isOn {
                 suggestions.prepareZeroState(history: vm.history, favorites: vm.favorites, isPrivate: vm.isPrivate)
@@ -4507,19 +4945,9 @@ struct ContentView: View {
         .sheet(isPresented: $showDownloads) { AvDownloadsSheet(dl: dl, onOpenSource: { openURL($0) }, onToast: { vm.showToast($0) }) }
         .sheet(item: $shotResult) { AvScreenshotPreviewSheet(shot: $0) }
         .sheet(item: $expFile) { AvExportPicker(url: $0.url) }
-        .sheet(item: $playFile) { AvPlayerRouterSheet(url: $0.url) }
+        .fullScreenCover(item: $playFile) { AvPlayerRouterSheet(url: $0.url, playlist: dl.videoPlaylist) }
         .sheet(item: $qlFile) { AvQuickLookSheet(url: $0.url) }
-        .alert("Download File?", isPresented: confirmDLBinding) {
-            if let p = vm.pendingDL {
-                Button("Download") {
-                    dl.startGeneric(url: p.url, referer: p.referer, filename: p.filename, mime: p.mimeType, expectedBytes: p.expectedBytes, category: p.category)
-                    vm.pendingDL = nil; vm.showToast("Downloading \(p.filename)")
-                }
-                Button("Cancel", role: .cancel) { vm.pendingDL = nil }
-            }
-        } message: {
-            if let p = vm.pendingDL { Text("\(p.filename) (\(p.category.rawValue))") }
-        }
+        .sheet(item: $vm.pendingDL) { pending in AvNewTransfer(dl: dl, pending: pending) }
         .alert("Download Complete", isPresented: dlCompleteBinding) {
             if let item = dl.promptSaveItem {
                 let u = dl.fileURL(for: item)
@@ -4541,12 +4969,21 @@ struct ContentView: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 10) {
-            if !focused {
-                Button { vm.activeTab.goBackOrHome() } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 18, weight: .semibold)).foregroundColor(vm.activeTab.isStartPage ? .white.opacity(0.35) : .white).frame(width: 48, height: 48).avCircle(!vm.activeTab.isStartPage)
-                }.disabled(vm.activeTab.isStartPage)
+        VStack(spacing: 5) {
+            HStack(spacing: 8) {
+                addressPill
+                if focused {
+                    Button { suggestions.clear(); focused = false } label: {
+                        Image(systemName: "xmark").frame(width: 44, height: 44).foregroundColor(.white).avCircle(true)
+                    }.accessibilityLabel("Cancel")
+                }
             }
+            if !focused { navigationRow }
+        }
+        .frame(maxWidth: 680)
+    }
+
+    private var addressPill: some View {
             HStack(spacing: 8) {
                 if focused {
                     Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundColor(.white.opacity(0.75))
@@ -4569,20 +5006,55 @@ struct ContentView: View {
                             }
                         }
                     ).frame(height: 36)
-                } else if vm.activeTab.isStartPage {
-                    Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundColor(.white.opacity(0.85))
-                    Text("Search or enter website name").font(.system(size: 16)).foregroundColor(.white.opacity(0.65)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    pageMenu
-                    Text(vm.activeTab.displayHost.isEmpty ? vm.activeTab.urlString : vm.activeTab.displayHost).font(.system(size: 15.5, weight: .medium)).foregroundColor(.white).lineLimit(1).frame(maxWidth: .infinity)
-                    Button { if vm.activeTab.isLoading { vm.activeTab.webView.stopLoading() } else { vm.activeTab.webView.reload() } } label: {
-                        Image(systemName: vm.activeTab.isLoading ? "xmark" : "arrow.clockwise").font(.system(size: 14, weight: .semibold)).foregroundColor(.white.opacity(0.9)).frame(width: 28, height: 28)
+                    if !vm.activeTab.isStartPage {
+                        Button { showSettings = true } label: {
+                            Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "shield")
+                                .frame(width: 44, height: 44)
+                        }.accessibilityLabel("Protection settings")
+                    }
+                    Button {
+                        addr = vm.activeTab.isStartPage ? "" : vm.activeTab.urlString
+                        focused = true
+                    } label: {
+                        HStack {
+                            if vm.activeTab.isStartPage {
+                                Image(systemName: vm.isPrivate ? "eyeglasses" : "magnifyingglass")
+                                Text(vm.isPrivate ? "Private search" : "Search or enter URL")
+                                Spacer()
+                            } else {
+                                Spacer(minLength: 0)
+                                if vm.isPrivate { Image(systemName: "eyeglasses") }
+                                Text(vm.activeTab.displayHost.isEmpty ? vm.activeTab.urlString : vm.activeTab.displayHost)
+                                    .font(.subheadline.weight(.medium))
+                                Spacer(minLength: 0)
+                            }
+                        }.lineLimit(1).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    }
+                    if !vm.activeTab.isStartPage {
+                        Button {
+                            if vm.activeTab.isLoading { vm.activeTab.webView.stopLoading() }
+                            else { vm.activeTab.webView.reload() }
+                        } label: {
+                            Image(systemName: vm.activeTab.isLoading ? "xmark" : "arrow.clockwise")
+                                .frame(width: 44, height: 44)
+                        }.accessibilityLabel(vm.activeTab.isLoading ? "Stop loading" : "Reload")
                     }
                 }
-            }.padding(.horizontal, 14).frame(height: 48).avCapsule(!vm.activeTab.isStartPage || focused)
+            }
+            .foregroundColor(ink).buttonStyle(.plain)
+            .padding(.horizontal, focused || vm.activeTab.isStartPage ? 16 : 4).frame(height: 48)
+            .background { if focused { Color.black.opacity(0.88) } else { theme.surface } }
+            .overlay(alignment: .bottom) {
+                if vm.activeTab.isLoading && !vm.activeTab.isStartPage {
+                    ProgressView(value: vm.activeTab.estimatedProgress).progressViewStyle(.linear)
+                        .tint(theme.accent).animation(.easeOut(duration: 0.18), value: vm.activeTab.estimatedProgress)
+                }
+            }
+            .clipShape(Capsule()).overlay(Capsule().strokeBorder(.white.opacity(0.28)))
+            .shadow(color: .black.opacity(0.18), radius: 7, y: 3)
             .offset(x: barDragX)
             .contentShape(Capsule())
-            .onTapGesture { if !focused { addr = vm.activeTab.isStartPage ? "" : vm.activeTab.urlString; focused = true } }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 18, coordinateSpace: .local)
                     .onChanged { val in
@@ -4595,7 +5067,7 @@ struct ContentView: View {
                         guard !focused else { return }
                         let dx = val.translation.width
                         let dy = val.translation.height
-                        if dy < -36 && abs(dy) > abs(dx) * 1.4 {
+                        if (barAtTop ? dy > 36 : dy < -36) && abs(dy) > abs(dx) * 1.4 {
                             barDragX = 0
                             openTabSwitcher()
                         } else if abs(dx) > 56 && abs(dx) > abs(dy) * 1.3 && vm.currentTabs.count > 1 {
@@ -4606,28 +5078,42 @@ struct ContentView: View {
                         }
                     }
             )
-            if focused {
-                Button { suggestions.clear(); focused = false } label: { Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.white).frame(width: 48, height: 48).avCircle(true) }
-            } else {
-                Button { openTabSwitcher() } label: {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(.white, lineWidth: 1.8)
-                            .frame(width: 21, height: 21)
-                        Text("\(vm.currentTabs.count)")
-                            .font(.system(size: vm.currentTabs.count > 9 ? 9.5 : 11.5, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .minimumScaleFactor(0.7)
-                    }
-                    .frame(width: 48, height: 48)
-                    .avCircle(!vm.activeTab.isStartPage)
-                }
-            }
+    }
+
+    private var navigationRow: some View {
+        HStack(spacing: 0) {
+            Button { vm.activeTab.goBackOrHome() } label: {
+                Image(systemName: "chevron.left").frame(maxWidth: .infinity, minHeight: 44)
+            }.disabled(vm.activeTab.isStartPage).accessibilityLabel("Back")
+            Button { vm.activeTab.webView.goForward() } label: {
+                Image(systemName: "chevron.right").frame(maxWidth: .infinity, minHeight: 44)
+            }.disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward")
+            Button {
+                if vm.activeTab.isStartPage { _ = vm.newTab(); vm.startSection = .favorites }
+                else { showShare = true }
+            } label: {
+                Image(systemName: vm.activeTab.isStartPage ? "plus" : "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }.accessibilityLabel(vm.activeTab.isStartPage ? "New tab" : "Share")
+            Button { openTabSwitcher() } label: {
+                Text(String(vm.currentTabs.count)).font(.caption.bold()).minimumScaleFactor(0.6)
+                    .frame(width: 22, height: 22).overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.7))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }.accessibilityLabel("Tabs, \(vm.currentTabs.count)")
+            pageMenu.frame(maxWidth: .infinity, minHeight: 44)
         }
+        .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
+        .background { theme.surface.clipShape(Capsule()) }
     }
 
     private var pageMenu: some View {
         Menu {
+            Button { customize = true } label: { Label("Customize", systemImage: "slider.horizontal.3") }
+            if vm.activeTab.isStartPage {
+                Button { showSettings = true } label: { Label("Browser Settings", systemImage: "gearshape") }
+                Button { showDownloads = true } label: { Label("Downloads", systemImage: "folder") }
+                Button { showAddFav = true } label: { Label("Add Favorite", systemImage: "star") }
+            } else {
             Section("Capture & Download") {
                 Button { takeFullScreenshot() } label: { Label("Full-Page Screenshot", systemImage: "camera.viewfinder") }
                 Button { vm.activeTab.downloadCurrentPageFile() } label: { Label("Download Current File", systemImage: "arrow.down.doc") }
@@ -4654,9 +5140,10 @@ struct ContentView: View {
             Button { vm.addRead(vm.activeTab.title, vm.activeTab.urlString) } label: { Label("Add to Reading List", systemImage: "eyeglasses") }
             Button { vm.activeTab.goHome(); vm.startSection = .history } label: { Label("History", systemImage: "clock") }
             Button { showShare = true } label: { Label("Share", systemImage: "square.and.arrow.up") }
+            }
         } label: {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: vm.isMobileMode ? "iphone" : "desktopcomputer").font(.system(size: 16, weight: .medium)).foregroundColor(.white.opacity(0.9)).frame(width: 28, height: 28)
+                Image(systemName: "ellipsis").frame(width: 44, height: 44).accessibilityLabel("More options")
                 if dl.activeCount > 0 { Circle().fill(.blue).frame(width: 7, height: 7).offset(x: 1, y: 2) }
                 else if vm.adBlocker { Circle().fill(.green).frame(width: 6, height: 6).offset(x: 1, y: 2) }
             }
@@ -4781,6 +5268,7 @@ struct ContentView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
                     morphing = false
                     morphTab = nil
+                    morphSnapshot = nil
                     isTransitioning = false
                 }
             }
@@ -4795,7 +5283,12 @@ struct ContentView: View {
             )
             beginZoom(img)
         } else {
-            active.captureTabSnapshot { beginZoom(active.snapshot) }
+            if let preview = active.snapshot {
+                beginZoom(preview)
+                active.captureTabSnapshot()
+            } else {
+                active.captureTabSnapshot { beginZoom(active.snapshot) }
+            }
         }
     }
 
@@ -4827,6 +5320,7 @@ struct ContentView: View {
             showTabs = false
             morphing = false
             morphTab = nil
+            morphSnapshot = nil
             isTransitioning = false
         }
     }
@@ -4849,6 +5343,7 @@ struct ContentView: View {
     }
 
     private func reopenClosedTab(_ info: AvClosedTabSnapshot) {
+        guard !vm.isPrivate, !info.isPrivate else { return }
         vm.recentlyClosed.removeAll { $0.id == info.id }
         let restored = vm.newTab(info.isPrivate)
         if !info.isStartPage && !info.url.isEmpty {
@@ -4889,6 +5384,7 @@ struct ContentView: View {
             showTabs = false
             morphing = false
             morphTab = nil
+            morphSnapshot = nil
             isTransitioning = false
         }
     }
@@ -4910,5 +5406,222 @@ struct ContentView: View {
         let h: CGFloat = 248
         let y = min(max(82, 82 + row * (h + 50)), max(82, safeSize.height - h - 110))
         return CGRect(x: pad + col * (w + gap), y: y, width: w, height: h)
+    }
+}
+
+private protocol AvLibraryEntry: Identifiable where ID == UUID {
+    var title: String { get }
+    var url: String { get }
+    var timestamp: Date? { get }
+}
+
+extension AvFavorite: AvLibraryEntry { var timestamp: Date? { nil } }
+extension AvHistoryEntry: AvLibraryEntry { var timestamp: Date? { date } }
+extension AvReadingItem: AvLibraryEntry { var timestamp: Date? { addedDate } }
+
+private struct AvLibraryList<Entry: AvLibraryEntry>: View {
+    let title: String
+    let items: [Entry]
+    let emptyText: String
+    let onOpen: (String) -> Void
+    let onRemove: (UUID) -> Void
+    var onAdd: (() -> Void)? = nil
+    var onClear: (() -> Void)? = nil
+    @State private var search = ""
+    @State private var confirming = false
+
+    var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = query.isEmpty ? items : items.filter {
+            $0.title.localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(title).font(.title2.bold())
+                Text(String(matches.count)).font(.subheadline.monospacedDigit()).opacity(0.8)
+                Spacer()
+                if let onAdd {
+                    Button(action: onAdd) { Label("Add", systemImage: "plus") }
+                        .padding(.horizontal, 14).frame(minHeight: 44).avCapsule()
+                }
+                if let onClear, !items.isEmpty {
+                    Button("Clear All") { confirming = true }
+                        .padding(.horizontal, 14).frame(minHeight: 44).avCapsule(true)
+                        .confirmationDialog("Clear all browsing history?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Clear All History", role: .destructive, action: onClear)
+                            Button("Cancel", role: .cancel) {}
+                        }
+                }
+            }
+            HStack {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Search \(title)", text: $search, prompt: Text("Search \(title)").foregroundColor(.white.opacity(0.75)))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
+                if !search.isEmpty {
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 46).avCapsule(true)
+
+            LazyVStack(spacing: 0) {
+                if matches.isEmpty {
+                    Text(query.isEmpty ? emptyText : "No matching pages")
+                        .font(.subheadline).padding(.vertical, 24).frame(maxWidth: .infinity)
+                }
+                ForEach(matches) { item in
+                    row(item)
+                    if item.id != matches.last?.id { Divider().overlay(Color.white.opacity(0.16)) }
+                }
+            }
+            .padding(.horizontal, 14)
+            .background(Color.black.opacity(0.36), in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Color.white.opacity(0.16)))
+        }
+        .foregroundColor(.white)
+        .buttonStyle(.plain)
+    }
+
+    private func row(_ item: Entry) -> some View {
+        HStack(spacing: 4) {
+            Button { onOpen(item.url) } label: {
+                HStack(spacing: 12) {
+                    if let favorite = item as? AvFavorite {
+                        AvFavTile(item: favorite, size: 36)
+                    } else {
+                        Image(systemName: item is AvHistoryEntry ? "clock" : "eyeglasses")
+                            .frame(width: 36, height: 36).background(Color.white.opacity(0.12), in: Circle())
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.subheadline.bold()).lineLimit(2)
+                        Text(item.url).font(.caption).opacity(0.8).lineLimit(1).truncationMode(.middle)
+                        if let date = item.timestamp {
+                            Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption2).opacity(0.75)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 12).contentShape(Rectangle())
+            }
+            Button(role: .destructive) { onRemove(item.id) } label: {
+                Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Remove \(item.title)")
+        }
+    }
+}
+
+private struct AvTransferStats: View {
+    let items: [AvDownloadItem]
+    @State private var samples: [Double] = []
+    @State private var storage = ""
+    private var speed: Double {
+        items.filter { $0.status == .downloading }.reduce(0) { $0 + max(0, $1.speedBytesPerSec) }
+    }
+    private func sample() {
+        samples = Array((samples + [speed]).suffix(36))
+        if let disk = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
+           let free = disk[.systemFreeSize] as? NSNumber { storage = avFmtBytes(free.int64Value) + " available" }
+    }
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(avFmtBytes(Int64(speed)) + "/s").font(.title2.bold().monospacedDigit())
+                Text("\(items.filter { $0.status == .downloading }.count) active · \(items.filter { $0.status == .queued }.count) queued")
+                Text(storage).foregroundColor(.secondary)
+            }.font(.caption)
+            Spacer()
+            Canvas { context, size in
+                var line = Path()
+                let peak = max(1, samples.max() ?? 1)
+                for (index, value) in samples.enumerated() {
+                    let point = CGPoint(x: size.width * CGFloat(index) / CGFloat(max(1, samples.count - 1)),
+                                        y: size.height * CGFloat(1 - value / peak))
+                    if index == 0 { line.move(to: point) } else { line.addLine(to: point) }
+                }
+                context.stroke(line, with: .color(.teal), lineWidth: 2.5)
+            }.frame(maxWidth: 150).frame(height: 44)
+        }
+        .onAppear { sample() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in sample() }
+    }
+}
+
+private struct AvVideoThumb: View {
+    let url: URL
+    @State private var frameImage: UIImage?
+    @State private var duration = ""
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Color.secondary.opacity(0.15).overlay(Image(systemName: "film"))
+            if let frameImage { Image(uiImage: frameImage).resizable().scaledToFill() }
+            if !duration.isEmpty { Text(duration).font(.caption2.bold()).foregroundColor(.white).padding(3).background(.black.opacity(0.7)) }
+        }.frame(width: 80, height: 54).clipShape(RoundedRectangle(cornerRadius: 9))
+        .task(id: url) {
+            let asset = AVURLAsset(url: url)
+            if let length = try? await asset.load(.duration) { duration = avFmtDur(length.seconds) }
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 240, height: 160)
+            if let result = try? await generator.image(at: .zero), !Task.isCancelled {
+                frameImage = UIImage(cgImage: result.image)
+            }
+        }
+    }
+}
+
+private struct AvNewTransfer: View {
+    @ObservedObject var dl: AvDownloadManager
+    @Environment(\.dismiss) private var dismiss
+    var pending: AvPendingDownload? = nil
+    @State private var address = ""
+    @State private var name = ""
+    @State private var duplicate = false
+    private var target: URL? {
+        guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["https","http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        return url
+    }
+    private var filename: String {
+        let raw = name.isEmpty ? (target?.lastPathComponent ?? "") : name
+        let safe = AvFile.sanitize(raw)
+        return [".",".."].contains(safe) ? "Download" : safe
+    }
+    private func start() {
+        guard let url = target else { return }
+        dl.startGeneric(url: url, referer: pending?.referer ?? "", filename: filename, mime: pending?.mimeType,
+                        expectedBytes: pending?.expectedBytes ?? 0, category: AvFile.category(filename: filename, mime: pending?.mimeType),
+                        store: pending?.store ?? dl.activeWebView?.configuration.websiteDataStore ?? .nonPersistent())
+        dismiss()
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Direct link") {
+                    TextField("https://", text: $address).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.URL).disabled(pending != nil)
+                }
+                Section("Save as") {
+                    TextField("Filename", text: $name).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Text(dl.reservedName(filename)).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            .onAppear { if let pending { address = pending.url.absoluteString; name = pending.filename } }
+            .navigationTitle("New Download").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Download") {
+                        if dl.items.contains(where: { $0.sourceURL == target?.absoluteString }) || dl.reservedName(filename) != filename {
+                            duplicate = true
+                        } else { start() }
+                    }.disabled(target == nil)
+                }
+            }
+            .confirmationDialog("This link or filename already exists.", isPresented: $duplicate, titleVisibility: .visible) {
+                Button("Download another copy") { start() }
+                Button("Cancel", role: .cancel) {}
+            }
+        }
     }
 }
