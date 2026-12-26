@@ -613,6 +613,56 @@ private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
     }
 }
 
+// Keep the session and all UI progress updates on one actor. AVFoundation
+// performs the actual encoding asynchronously.
+@MainActor
+private final class AvVideoExport {
+    private let session: AVAssetExportSession
+
+    init?(input: URL, preset: String) {
+        guard let session = AVAssetExportSession(asset: AVURLAsset(url: input), presetName: preset) else { return nil }
+        self.session = session
+        session.shouldOptimizeForNetworkUse = true
+    }
+
+    func run(to output: URL, progress: @escaping @MainActor (Double) -> Void) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let monitor = Task { @MainActor in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                progress(Double(session.progress))
+            }
+        }
+        defer { monitor.cancel() }
+        if #available(iOS 18.0, *) {
+            do {
+                try await session.export(to: output, as: .mp4)
+                return !Task.isCancelled
+            } catch { return false }
+        }
+        return await legacyExport(to: output)
+    }
+
+    private func legacyExport(to output: URL) async -> Bool {
+        session.outputURL = output
+        session.outputFileType = .mp4
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return false }
+            return await withCheckedContinuation { continuation in
+                session.exportAsynchronously { [self] in
+                    Task { @MainActor in
+                        continuation.resume(returning: self.session.status == .completed)
+                    }
+                }
+            }
+        } onCancel: { [self] in
+            // Only the export completion callback resumes the continuation.
+            Task { @MainActor in self.session.cancelExport() }
+        }
+    }
+}
+
 final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate, WKDownloadDelegate {
     @Published var items: [AvDownloadItem] = [] {
         didSet {
@@ -1414,23 +1464,24 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private func compressIfNeeded(_ input: URL, targetH: Int?, id: UUID) async -> URL {
         guard let h = targetH, !AvFile.needsVLC(input), AvMediaValidator.inspectFile(input) != .mpegTS, input.pathExtension.lowercased() != "ts" else { return input }
         let preset = h >= 1080 ? AVAssetExportPreset1920x1080 : h >= 720 ? AVAssetExportPreset1280x720 : h >= 480 ? AVAssetExportPreset640x480 : h >= 360 ? AVAssetExportPresetMediumQuality : AVAssetExportPresetLowQuality
-        guard let exp = AVAssetExportSession(asset: AVURLAsset(url: input), presetName: preset) else { return input }
+        return await convertVideo(input, preset: preset, height: h, id: id)
+    }
+
+    @MainActor
+    private func convertVideo(_ input: URL, preset: String, height h: Int, id: UUID) async -> URL {
+        guard !Task.isCancelled, let i = items.firstIndex(where: { $0.id == id }),
+              let exporter = AvVideoExport(input: input, preset: preset) else { return input }
         let out = input.deletingLastPathComponent().appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_c\(h)p.mp4")
-        exp.outputURL = out; exp.outputFileType = .mp4; exp.shouldOptimizeForNetworkUse = true
-        await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), !Task.isCancelled { self.items[i].status = .converting; self.items[i].progress = 0; self.items[i].speedBytesPerSec = 0; self.items[i].statusNote = "Compressing to \(h)p..." } }
-        let poll = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 250_000_000); let p = Double(exp.progress)
-                await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .converting { self.items[i].progress = min(0.99, p); self.items[i].statusNote = "Compressing to \(h)p (\(Int(p*100))%)..." } }
-            }
+        items[i].status = .converting
+        items[i].progress = 0
+        items[i].speedBytesPerSec = 0
+        items[i].statusNote = "Compressing to \(h)p..."
+        let ok = await exporter.run(to: out) { [weak self] p in
+            guard let self, let index = self.items.firstIndex(where: { $0.id == id }),
+                  self.items[index].status == .converting else { return }
+            self.items[index].progress = min(0.99, p)
+            self.items[index].statusNote = "Compressing to \(h)p (\(Int(p*100))%)..."
         }
-        let ok: Bool = await withTaskCancellationHandler {
-            await withCheckedContinuation { c in
-                exp.exportAsynchronously { c.resume(returning: exp.status == .completed) }
-                if Task.isCancelled { exp.cancelExport() }
-            }
-        } onCancel: { exp.cancelExport() }
-        poll.cancel()
         return ok && FileManager.default.fileExists(atPath: out.path) ? out : input
     }
     private func finalizeVideo(_ url: URL) throws -> URL {
@@ -4576,10 +4627,10 @@ final class AvSuggestionEngine: ObservableObject {
 
     func refreshPasteState() {
         let pb = UIPasteboard.general
-        pb.detectPatterns(for: [.probableWebURL]) { [weak self] result in
+        pb.detectPatterns(for: [\UIPasteboard.DetectedValues.probableWebURL]) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self, self.isZeroState else { return }
-                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+                if case .success(let patterns) = result, !patterns.isEmpty {
                     self.pasteKind = .url
                 } else if pb.hasStrings {
                     self.pasteKind = .text
