@@ -380,7 +380,32 @@ private enum AvScripts {
     """#
 
     static let popUpJS = "(function(){" + capGuard + #"""
-    if(window.__avP)return;window.__avP=1;var dr=/\.(pdf|zip|rar|7z|tar|gz|bz2|xz|exe|msi|dmg|pkg|apk|ipa|deb|iso|doc|docx|xls|xlsx|ppt|pptx|csv|rtf|txt|epub|jpg|jpeg|png|webp|gif|svg|heic|mp3|wav|m4a|flac|mkv|avi|mp4)(\?|#|$)/i,ar=/(doubleclick|googlesyndication|exoclick|juicyads|trafficjunky|popads|propellerads|adsterra|hilltopads|adcash|clickadu|monetag|zeroredirect)/i;function idl(u){return u&&!ar.test(u)&&(dr.test(u)||/^(blob:|data:)/i.test(u))}function n(d){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedPopup',detail:String(d||'Pop-up')})}catch(e){}}try{window.open=function(u){var s=String(u||'');if(idl(s)){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'downloadIntent',url:new URL(s,location.href).href})}catch(e){}return null}n(s);return{closed:true,focus:function(){},blur:function(){},close:function(){},location:{href:''}}}}catch(e){}document.addEventListener('click',function(e){try{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var t=(el.getAttribute('target')||'').toLowerCase(),h=(el.getAttribute('href')||'').toLowerCase(),x=false;try{x=new URL(el.href,location.href).hostname!==location.hostname}catch(r){}if(el.hasAttribute('download')||idl(el.href))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.7&&q.height>=innerHeight*0.5&&(parseFloat(cs.opacity)<0.15||cs.backgroundColor==='rgba(0, 0, 0, 0)')&&x){e.preventDefault();e.stopImmediatePropagation();el.remove();n(el.href);return}if(t==='_blank'||t==='_new'){e.preventDefault();e.stopImmediatePropagation();if(!x&&h&&!h.startsWith('javascript:'))location.href=el.href;else n(el.href)}}catch(r){}},true);setInterval(function(){try{document.querySelectorAll('a[target="_blank"],div[style*="z-index"],iframe[style*="opacity: 0"]').forEach(function(el){if((el.id&&el.id.indexOf('__avenger')===0)||(el.querySelector&&el.querySelector('video,iframe[src*="cloudflare"]')))return;var cs=getComputedStyle(el),q=el.getBoundingClientRect();if((parseInt(cs.zIndex,10)||0)>=9999&&(cs.position==='fixed'||cs.position==='absolute')&&q.width>=innerWidth*0.65&&q.height>=innerHeight*0.4&&(parseFloat(cs.opacity)<=0.05||cs.backgroundColor==='rgba(0, 0, 0, 0)')){el.remove();n('Overlay trap')}})}catch(e){}},1500)})();
+    // Prevent a failed window.open from falling back to the current page.
+    const nativeOpen = window.open;
+    window.open = function(raw, target, features) {
+        if (!raw || /^_(self|top|parent)$/i.test(target || '')) return nativeOpen.apply(window, arguments);
+        let url;
+        try { url = new URL(String(raw), document.baseURI); } catch (_) { return null; }
+        if (!/^https?:$/.test(url.protocol)) return nativeOpen.apply(window, arguments);
+        if (navigator.userActivation && !navigator.userActivation.isActive) return null;
+        nativeOpen.call(window, url.href, '_blank', features);
+        return {closed:true, focus(){}, blur(){}, close(){}, location:{href:''}};
+    };
+    document.addEventListener('click', function(event) {
+        const link = event.target.closest && event.target.closest('a[href]');
+        if (!event.isTrusted || !link || link.hasAttribute('download') ||
+            !/^https?:$/.test(link.protocol) || link.hostname === location.hostname) return;
+        const style = getComputedStyle(link), rect = link.getBoundingClientRect();
+        if (!['fixed','absolute'].includes(style.position) ||
+            rect.width < innerWidth * .7 || rect.height < innerHeight * .5 ||
+            !(Number(style.opacity) < .15 || (style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+              !link.textContent.trim() && !link.children.length))) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        nativeOpen.call(window, link.href, '_blank');
+        link.style.pointerEvents = 'none';
+    }, true);
+    })();
     """#
 
     static let adBlockJS = "(function(){" + capGuard + #"""
@@ -1682,7 +1707,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func activate() {
         lastUsed = Date()
         guard resident == nil, let url = resumeURL else { return }
-        userHost = url.host?.lowercased()
+        configureSite(url.host?.lowercased() ?? ""); userHost = url.host?.lowercased()
         webView.load(URLRequest(url: url))
     }
 
@@ -1716,13 +1741,38 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     var onHistory: ((String, String) -> Void)?
     var onOpenPicker: (() -> Void)?
     var onBlockedAd: (() -> Void)?
-    var onBlockedPopup: ((String) -> Void)?
+    func reloadIfResident() { resident?.reload() }
+    var onPopup: ((URLRequest, Bool) -> Void)?
+    var siteConfig: ((String) -> (Bool, Bool))?
+    var opener: UUID?
+    var pageID = UUID()
+    var hostKey: String { (resident?.url ?? URL(string: urlString))?.host?.lowercased() ?? "" }
+
+    func configureSite(_ host: String) {
+        guard let (ads, mobile) = siteConfig?(host),
+              ads != isAdBlock || mobile != isMobile else { return }
+        isAdBlock = ads
+        isMobile = mobile
+        configureScripts()
+    }
+
+    func openPopup(_ request: URLRequest) {
+        guard let url = request.url else { return }
+        configureSite(url.host?.lowercased() ?? "")
+        userHost = url.host?.lowercased()
+        isStartPage = false
+        urlString = url.absoluteString
+        displayHost = Self.cleanHost(url)
+        title = displayHost
+        webView.load(request)
+        sessionChanged?()
+    }
     var onConfirmDL: ((AvPendingDownload) -> Void)?
     var onToast: ((String) -> Void)?
     var isDark: Bool
     var isMobile: Bool
     var isAdBlock: Bool
-    var isPopBlock: Bool
+
     var downloadPDFs: Bool
     private var obs: [NSKeyValueObservation] = []
     private var lastY: CGFloat = 0
@@ -1730,17 +1780,17 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     private var userHost: String?
     private var lastImg: (url: URL, at: Date)?
 
-    init(isPrivate: Bool, dark: Bool, mobile: Bool, adBlock: Bool, popBlock: Bool, downloadPDFs: Bool, dl: AvDownloadManager) {
-        self.isPrivate = isPrivate; self.isDark = dark; self.isMobile = mobile; self.isAdBlock = adBlock; self.isPopBlock = popBlock; self.downloadPDFs = downloadPDFs; self.dl = dl
+    init(isPrivate: Bool, dark: Bool, mobile: Bool, adBlock: Bool, downloadPDFs: Bool, dl: AvDownloadManager) {
+        self.isPrivate = isPrivate; self.isDark = dark; self.isMobile = mobile; self.isAdBlock = adBlock; self.downloadPDFs = downloadPDFs; self.dl = dl
         super.init()
     }
 
     private func createWebView() -> WKWebView {
-        let popBlock = isPopBlock, mobile = isMobile
+        let mobile = isMobile
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true; cfg.allowsPictureInPictureMediaPlayback = true; cfg.allowsAirPlayForMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.preferences.isElementFullscreenEnabled = true
-        cfg.preferences.javaScriptCanOpenWindowsAutomatically = !popBlock
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         cfg.defaultWebpagePreferences.preferredContentMode = mobile ? .mobile : .desktop; cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         if isPrivate { cfg.websiteDataStore = .nonPersistent() }
         let webView = WKWebView(frame: .zero, configuration: cfg)
@@ -1772,11 +1822,11 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func configureScripts() {
         guard let webView = resident else { return }
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
-        webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = !isPopBlock; webView.configuration.preferences.isElementFullscreenEnabled = true
+        webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = false; webView.configuration.preferences.isElementFullscreenEnabled = true
         let edits = "window.avEdited = false; document.addEventListener('input', () => { window.avEdited = true }, true)"
         ucc.addUserScript(WKUserScript(source: edits, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         ucc.addUserScript(WKUserScript(source: AvScripts.universalDLJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        if isPopBlock { ucc.addUserScript(WKUserScript(source: AvScripts.popUpJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)) }
+        ucc.addUserScript(WKUserScript(source: AvScripts.popUpJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if isAdBlock {
             ucc.addUserScript(WKUserScript(source: AvScripts.adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             AvAdBlockerEngine.shared.prepare { [weak self] l in guard let s = self, s.isAdBlock, let l = l else { return }; s.resident?.configuration.userContentController.add(l) }
@@ -1786,7 +1836,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         ucc.addUserScript(WKUserScript(source: AvScripts.videoOverlayJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
     }
 
-    func updateProtection(ad: Bool, pop: Bool) { isAdBlock = ad; isPopBlock = pop; configureScripts(); if !isStartPage { resident?.reload() } }
+
     func enterFullscreen() { webView.evaluateJavaScript("if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen();", completionHandler: nil) }
     func refreshVideos() { detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0; webView.evaluateJavaScript("if(window.__avengerResetAndRescan)window.__avengerResetAndRescan();", completionHandler: nil) }
 
@@ -1809,7 +1859,6 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             DispatchQueue.main.async { self.activeVideoHeight = vh; self.activeVideoSrc = src; self.activeVideoDuration = dur; self.onOpenPicker?() }
         case "clearStreams": DispatchQueue.main.async { self.detectedVideos.removeAll() }
         case "blockedAd": DispatchQueue.main.async { self.onBlockedAd?() }
-        case "blockedPopup": DispatchQueue.main.async { self.onBlockedPopup?((b["detail"] as? String) ?? "Pop-up") }
         case "touchedImage":
             if let s = b["url"] as? String, !s.isEmpty, let u = URL(string: s) { lastImg = (u, Date()) } else { lastImg = nil }
         case "downloadIntent":
@@ -1846,13 +1895,13 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
         let u: URL? = (t.lowercased().hasPrefix("http://") || t.lowercased().hasPrefix("https://")) ? URL(string: t)
             : (!t.contains(" ") && (t.contains(".") || t.lowercased().hasPrefix("localhost"))) ? URL(string: "https://\(t)")
-            : URL(string: "https://www.google.com/search?q=\(t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t)")
+            : AvSearchProvider.current.url(t)
         guard let target = u else { return }
-        resumeURL = nil; resumeOffset = nil; safeMethod = true; snapshot = nil
+        configureSite(target.host?.lowercased() ?? ""); resumeURL = nil; resumeOffset = nil; safeMethod = true; snapshot = nil
         userHost = target.host?.lowercased(); isStartPage = false; isScrolledCompact = false; detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0
         urlString = target.absoluteString; displayHost = Self.cleanHost(target); title = displayHost; webView.load(buildReq(target)); sessionChanged?()
     }
-    func goHome() { resumeURL = nil; resumeOffset = nil; resident?.stopLoading(); isStartPage = true; isScrolledCompact = false; isInWebFullscreen = false; detectedVideos.removeAll(); title = "Start Page"; urlString = ""; displayHost = ""; sessionChanged?() }
+    func goHome() { pageID = UUID(); resumeURL = nil; resumeOffset = nil; resident?.stopLoading(); isStartPage = true; isScrolledCompact = false; isInWebFullscreen = false; detectedVideos.removeAll(); title = "Start Page"; urlString = ""; displayHost = ""; sessionChanged?() }
     func goBackOrHome() { if webView.canGoBack { webView.goBack() } else { goHome() } }
     func applyDark(_ on: Bool) { isDark = on; if !isStartPage { resident?.evaluateJavaScript(on ? AvScripts.darkOnJS : AvScripts.darkOffJS, completionHandler: nil) } }
     func applyMobile(_ on: Bool) {
@@ -1940,8 +1989,22 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             if nav.targetFrame?.isMainFrame == true { safeMethod = nav.request.httpMethod == "GET" }
             if AvAdBlockerEngine.isCaptchaURL(u) || u.scheme == "about" { decisionHandler(.allow, preferences); return }
             let main = nav.targetFrame?.isMainFrame ?? false, h = (u.host ?? "").lowercased()
-            if !main && isAdBlock && AvAdBlockerEngine.isAdURL(u) { DispatchQueue.main.async { self.onBlockedAd?() }; decisionHandler(.cancel, preferences); return }
-            if main && isPopBlock && AvAdBlockerEngine.isAdURL(u) && h != userHost && !AvFile.isDownloadableURL(u) { DispatchQueue.main.async { self.onBlockedPopup?(h) }; decisionHandler(.cancel, preferences); return }
+            if nav.targetFrame == nil { decisionHandler(.allow, preferences); return }
+            if !main && isAdBlock && AvAdBlockerEngine.isAdURL(u) {
+                onBlockedAd?()
+                decisionHandler(.cancel, preferences)
+                return
+            }
+            if main {
+                if h != hostKey && h != userHost && AvAdBlockerEngine.isAdURL(u)
+                    && !AvFile.isDownloadableURL(u) && nav.navigationType != .backForward {
+                    decisionHandler(.cancel, preferences)
+                    onPopup?(nav.request, nav.navigationType == .linkActivated)
+                    return
+                }
+                configureSite(h)
+                preferences.preferredContentMode = isMobile ? .mobile : .desktop
+            }
         }
         decisionHandler(.allow, preferences)
     }
@@ -1957,6 +2020,10 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     }
     func webView(_ wv: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         DispatchQueue.main.async { self.dl?.attachWKDownload(download, referer: self.urlString, store: wv.configuration.websiteDataStore); self.onToast?("Download started") }
+    }
+    func webView(_ wv: WKWebView, didCommit navigation: WKNavigation!) {
+        pageID = UUID()
+        userHost = nil
     }
     func webView(_ wv: WKWebView, didFinish nav: WKNavigation!) {
         let restoring = resumeURL != nil && resumeURL == wv.url
@@ -1981,8 +2048,9 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             DispatchQueue.main.async { self.onConfirmDL?(AvPendingDownload(url: u, referer: self.urlString, filename: name, mimeType: nil, expectedBytes: 0, category: AvFile.category(filename: name, mime: nil), store: wv.configuration.websiteDataStore)) }
             return nil
         }
-        if isPopBlock { DispatchQueue.main.async { self.onBlockedPopup?(nav.request.url?.host ?? "Pop-up") }; return nil }
-        if nav.targetFrame == nil, let u = nav.request.url { wv.load(buildReq(u)) }
+        if nav.targetFrame == nil {
+            onPopup?(nav.request, nav.navigationType == .linkActivated && nav.sourceFrame.isMainFrame)
+        }
         return nil
     }
     func webView(_ wv: WKWebView, contextMenuConfigurationForElement info: WKContextMenuElementInfo, completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
@@ -2054,9 +2122,86 @@ final class AvBrowserStore: ObservableObject {
     @Published var history: [AvHistoryEntry] = [] { didSet { save(history, "av_hist_v2") } }
     @Published var readingList: [AvReadingItem] = [] { didSet { save(readingList, "av_read_v2") } }
     @Published var adaptiveDark: Bool { didSet { UserDefaults.standard.set(adaptiveDark, forKey: "av_dark_v2"); allTabs.forEach { $0.applyDark(adaptiveDark) } } }
-    @Published var isMobileMode = false { didSet { allTabs.forEach { $0.applyMobile(isMobileMode) }; scheduleSave() } }
-    @Published var adBlocker: Bool { didSet { UserDefaults.standard.set(adBlocker, forKey: "av_ad_v1"); allTabs.forEach { $0.updateProtection(ad: adBlocker, pop: popUpBlocker) } } }
-    @Published var popUpBlocker: Bool { didSet { UserDefaults.standard.set(popUpBlocker, forKey: "av_pop_v1"); allTabs.forEach { $0.updateProtection(ad: adBlocker, pop: popUpBlocker) } } }
+    @Published var isMobileMode = false { didSet { refreshSites(); scheduleSave() } }
+    @Published var adBlocker: Bool { didSet { UserDefaults.standard.set(adBlocker, forKey: "av_ad_v1"); refreshSites() } }
+    @Published var popupMode = AvPopupMode(rawValue: UserDefaults.standard.string(forKey: "av.popup.mode") ?? "") ?? .ask {
+        didSet { UserDefaults.standard.set(popupMode.rawValue, forKey: "av.popup.mode") }
+    }
+    @Published var popup: AvPopup?
+    @Published var rules = AvSiteRule.read() {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(rules), forKey: "av.site.rules") }
+    }
+    @Published var temporary: [String: AvSiteRule] = [:]
+    @Published var counts: [String: AvCounts] = [:]
+    private var nextPrompt = Date.distantPast
+
+    func rule(_ host: String, _ priv: Bool) -> AvSiteRule {
+        (priv ? temporary[host] : rules[host]) ?? AvSiteRule()
+    }
+
+    func setRule(_ host: String, _ value: AvSiteRule) {
+        guard !host.isEmpty else { return }
+        let item = value == AvSiteRule() ? nil : value
+        if isPrivate { temporary[host] = item } else { rules[host] = item }
+        refreshSites()
+    }
+
+    func refreshSites() {
+        for tab in allTabs {
+            let previous = (tab.isAdBlock, tab.isMobile)
+            tab.configureSite(tab.hostKey)
+            if previous != (tab.isAdBlock, tab.isMobile), !tab.isStartPage {
+                tab.reloadIfResident()
+            }
+        }
+    }
+
+    func countKey(_ tab: AvTab) -> String { (tab.isPrivate ? "p:" : "n:") + tab.hostKey }
+    private func clearPrivateRules() {
+        temporary.removeAll()
+        counts = counts.filter { !$0.key.hasPrefix("p:") }
+    }
+    private func blocked(_ key: String) {
+        blockedPopups += 1
+        counts[key, default: AvCounts()].popups += 1
+    }
+
+    private func requestPopup(_ request: URLRequest, from tab: AvTab, direct: Bool) {
+        guard activeTab === tab, !tab.isStartPage, !tab.hostKey.isEmpty,
+              let url = request.url, ["https","http"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, let destination = url.host, !destination.isEmpty
+        else { return }
+        let mode = rule(tab.hostKey, tab.isPrivate).popup ?? popupMode
+        let key = countKey(tab)
+        guard mode != .block, popup == nil, Date() >= nextPrompt else { blocked(key); return }
+        let item = AvPopup(source: tab.id, page: tab.pageID, host: tab.hostKey, key: key,
+                           destination: destination, request: request)
+        popup = item
+        if mode == .allow && (direct || tab.opener == nil || !AvAdBlockerEngine.isAdURL(url)) {
+            resolve(item, open: true)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.resolve(item, open: false)
+        }
+    }
+
+    func resolve(_ item: AvPopup, open: Bool, remember: Bool = false) {
+        guard popup?.id == item.id else { return }
+        popup = nil
+        nextPrompt = Date().addingTimeInterval(0.45)
+        guard activeTab.id == item.source, activeTab.pageID == item.page,
+              activeTab.hostKey == item.host, !activeTab.isStartPage else { blocked(item.key); return }
+        if remember {
+            var value = rule(item.host, isPrivate)
+            value.popup = open ? .allow : .block
+            setRule(item.host, value)
+        }
+        guard open else { blocked(item.key); return }
+        let child = newTab()
+        child.opener = item.source
+        child.openPopup(item.request)
+    }
     @Published var downloadPDFs: Bool { didSet { UserDefaults.standard.set(downloadPDFs, forKey: "av_pdf_v1"); allTabs.forEach { $0.downloadPDFs = downloadPDFs } } }
     @Published var showAllFavs = true
     @Published var showVideoPicker = false
@@ -2080,18 +2225,18 @@ final class AvBrowserStore: ObservableObject {
         self.dl = dl
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
         let d = UserDefaults.standard.bool(forKey: "av_dark_v2")
-        let ad = UserDefaults.standard.object(forKey: "av_ad_v1") as? Bool ?? true, pop = UserDefaults.standard.object(forKey: "av_pop_v1") as? Bool ?? true
+        let ad = UserDefaults.standard.object(forKey: "av_ad_v1") as? Bool ?? true
         let pdf = UserDefaults.standard.bool(forKey: "av_pdf_v1")
-        adaptiveDark = d; adBlocker = ad; popUpBlocker = pop; downloadPDFs = pdf
+        adaptiveDark = d; adBlocker = ad; downloadPDFs = pdf
         AvAdBlockerEngine.shared.prepare { _ in }
-        let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
-        let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
+        let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
+        let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         normalTabs = [n0]; privateTabs = [p0]; activeNormalID = n0.id; activePrivateID = p0.id
         loadData()
         if restoreSession, let archive = AvSession.read() {
             isMobileMode = archive.mobile
             normalTabs = archive.pages.map { entry in
-                let tab = AvTab(isPrivate: false, dark: d, mobile: archive.mobile, adBlock: ad, popBlock: pop, downloadPDFs: pdf, dl: dl)
+                let tab = AvTab(isPrivate: false, dark: d, mobile: archive.mobile, adBlock: ad, downloadPDFs: pdf, dl: dl)
                 tab.restore(entry)
                 return tab
             }
@@ -2141,6 +2286,10 @@ final class AvBrowserStore: ObservableObject {
         toastWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: w)
     }
     private func bind() {
+        if let item = popup, item.source != activeTab.id {
+            popup = nil
+            blocked(item.key)
+        }
         activeTab.activate()
         dl.activeWebView = activeTab.webView
         scheduleSave()
@@ -2154,15 +2303,27 @@ final class AvBrowserStore: ObservableObject {
         if !t.isPrivate { t.sessionChanged = { [weak self] in self?.scheduleSave() } }
         if !t.isPrivate { t.onHistory = { [weak self] ti, u in DispatchQueue.main.async { self?.recordHistory(ti, u) } } }
         t.onOpenPicker = { [weak self] in DispatchQueue.main.async { self?.showVideoPicker = true } }
-        t.onBlockedAd = { [weak self] in DispatchQueue.main.async { self?.blockedAds += 1 } }
-        t.onBlockedPopup = { [weak self] _ in DispatchQueue.main.async { self?.blockedPopups += 1; self?.showToast("Blocked pop-up") } }
+        t.siteConfig = { [weak self, weak t] host in
+            guard let self, let t else { return (true, false) }
+            let value = self.rule(host, t.isPrivate)
+            return (value.ads ?? self.adBlocker, value.desktop.map { !$0 } ?? self.isMobileMode)
+        }
+        t.onBlockedAd = { [weak self, weak t] in
+            guard let self, let t else { return }
+            self.blockedAds += 1
+            self.counts[self.countKey(t), default: AvCounts()].ads += 1
+        }
+        t.onPopup = { [weak self, weak t] request, direct in
+            guard let self, let t else { return }
+            self.requestPopup(request, from: t, direct: direct)
+        }
         t.onConfirmDL = { [weak self] p in DispatchQueue.main.async { self?.pendingDL = p } }
         t.onToast = { [weak self] m in DispatchQueue.main.async { self?.showToast(m) } }
     }
     func select(_ t: AvTab) { if isPrivate { activePrivateID = t.id } else { activeNormalID = t.id }; bind() }
     @discardableResult func newTab(_ priv: Bool? = nil) -> AvTab {
         let p = priv ?? isPrivate
-        let t = AvTab(isPrivate: p, dark: adaptiveDark, mobile: isMobileMode, adBlock: adBlocker, popBlock: popUpBlocker, downloadPDFs: downloadPDFs, dl: dl)
+        let t = AvTab(isPrivate: p, dark: adaptiveDark, mobile: isMobileMode, adBlock: adBlocker, downloadPDFs: downloadPDFs, dl: dl)
         wire(t); if p { privateTabs.append(t); activePrivateID = t.id } else { normalTabs.append(t); activeNormalID = t.id }; bind(); return t
     }
     func close(_ t: AvTab) {
@@ -2179,17 +2340,17 @@ final class AvBrowserStore: ObservableObject {
         }
         if t.isPrivate {
             privateTabs.removeAll { $0.id == t.id }
-            if privateTabs.isEmpty { _ = newTab(true) }
-            else if activePrivateID == t.id { activePrivateID = privateTabs.last!.id }
+            if privateTabs.isEmpty { clearPrivateRules(); _ = newTab(true) }
+            else if activePrivateID == t.id { activePrivateID = privateTabs.first(where: { $0.id == t.opener })?.id ?? privateTabs.last!.id }
         } else {
             normalTabs.removeAll { $0.id == t.id }
             if normalTabs.isEmpty { _ = newTab(false) }
-            else if activeNormalID == t.id { activeNormalID = normalTabs.last!.id }
+            else if activeNormalID == t.id { activeNormalID = normalTabs.first(where: { $0.id == t.opener })?.id ?? normalTabs.last!.id }
         }
         bind()
     }
     func closeAll() {
-        if isPrivate { privateTabs.removeAll(); _ = newTab(true) }
+        if isPrivate { clearPrivateRules(); privateTabs.removeAll(); _ = newTab(true) }
         else { normalTabs.removeAll(); _ = newTab(false) }
     }
     func closeOthers(keeping t: AvTab) {
@@ -2389,57 +2550,364 @@ private struct AvPlayerRouterSheet: View {
     }
 }
 
-private struct AvSettingsSheet: View {
-    @State private var confirmingClear = false
-    @Environment(\.dismiss) private var dismiss
+private enum AvSearchProvider: String, CaseIterable {
+    case google = "Google", duck = "DuckDuckGo", bing = "Bing"
+    static var current: Self { Self(rawValue: UserDefaults.standard.string(forKey: "av.search") ?? "") ?? .google }
+    func url(_ query: String) -> URL? {
+        let base: String
+        switch self {
+        case .google: base = "https://www.google.com/search"
+        case .duck: base = "https://duckduckgo.com/"
+        case .bing: base = "https://www.bing.com/search"
+        }
+        var parts = URLComponents(string: base)
+        parts?.queryItems = [URLQueryItem(name: "q", value: query)]
+        return parts?.url
+    }
+}
+
+enum AvPopupMode: String, CaseIterable, Codable {
+    case ask = "Ask Every Time", allow = "Allow in New Tab", block = "Block All"
+}
+
+struct AvSiteRule: Codable, Equatable {
+    var popup: AvPopupMode?
+    var ads: Bool?
+    var desktop: Bool?
+
+    static func read() -> [String: AvSiteRule] {
+        guard let data = UserDefaults.standard.data(forKey: "av.site.rules") else { return [:] }
+        return (try? JSONDecoder().decode([String: AvSiteRule].self, from: data)) ?? [:]
+    }
+}
+
+struct AvCounts {
+    var ads = 0
+    var popups = 0
+}
+
+struct AvPopup: Identifiable {
+    let id = UUID()
+    let source: UUID
+    let page: UUID
+    let host: String
+    let key: String
+    let destination: String
+    let request: URLRequest
+}
+
+private struct AvPopupPicker: View {
     @ObservedObject var vm: AvBrowserStore
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Toggle("Restore Normal Tabs on Launch", isOn: $vm.restoreSession)
-                    Toggle("Suspend Inactive Tabs", isOn: $vm.suspendTabs)
-                } header: {
-                    Text("Tabs")
-                } footer: {
-                    Text("Private tabs are never saved. Suspended pages reload when opened and may lose unsaved changes or back and forward history.")
-                }
-                Section("Ad & Pop-Up Protection") {
-                    Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker (All Sites & YouTube)", systemImage: "shield.lefthalf.filled") }
-                    Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker (Allows Downloads)", systemImage: "hand.raised.fill") }
-                    HStack { Text("Ads Blocked"); Spacer(); Text("\(vm.blockedAds)").fontWeight(.semibold).foregroundColor(.green) }
-                    HStack { Text("Pop-Ups Blocked"); Spacer(); Text("\(vm.blockedPopups)").fontWeight(.semibold).foregroundColor(.blue) }
-                }
-                Section("Downloads & Browsing") {
-                    Toggle(isOn: $vm.downloadPDFs) { Label("Download PDFs Instead of Viewing", systemImage: "doc.fill") }
-                    Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode (Off = Desktop PC)", systemImage: "iphone") }
-                    Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
-                    HStack { Label("IDM Turbo Engine", systemImage: "bolt.fill"); Spacer(); Text("Up to 6 streams").font(.caption.bold()).foregroundColor(.green) }
-                    HStack {
-                        Label("MKV / AVI Player", systemImage: "film.fill")
-                        Spacer()
-                        #if canImport(VLCKitSPM)
-                        Text("VLCKit Active").font(.caption.bold()).foregroundColor(.green)
-                        #else
-                        Text("Add VLCKitSPM").font(.caption.bold()).foregroundColor(.orange)
-                        #endif
-                    }
-                }
-                Section {
-                    Button(role: .destructive) { confirmingClear = true } label: { Label("Clear Browsing History", systemImage: "trash") }
-                        .disabled(vm.history.isEmpty)
-                        .confirmationDialog("Clear all browsing history?", isPresented: $confirmingClear, titleVisibility: .visible) {
-                            Button("Clear All History", role: .destructive) { vm.history.removeAll() }
-                            Button("Cancel", role: .cancel) {}
-                        }
-                    Button { vm.blockedAds = 0; vm.blockedPopups = 0 } label: { Label("Reset Blocked Counters", systemImage: "arrow.counterclockwise") }
-                }
-            }
-            .navigationTitle("Browser Settings").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        Picker("Pop-ups", selection: $vm.popupMode) {
+            ForEach(AvPopupMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
         }
     }
 }
+
+private struct AvPopupPill: View {
+    @ObservedObject var vm: AvBrowserStore
+    let item: AvPopup
+    @State private var offset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private func choice(_ open: Bool) -> some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            vm.resolve(item, open: open)
+        } label: {
+            Text(open ? "Open ↗" : "Block")
+                .font(.subheadline.bold()).foregroundColor(open ? .black : .white)
+                .padding(.horizontal, 13).frame(minHeight: 36)
+                .background(open ? Color.mint : Color.white.opacity(0.2), in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(open ? "Always allow from \(item.host)" : "Always block from \(item.host)") {
+                vm.resolve(item, open: open, remember: true)
+            }
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Open pop-up?").font(.subheadline.bold())
+                Text(item.destination).font(.caption).opacity(0.84).truncationMode(.middle)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            choice(false)
+            choice(true)
+        }
+        .lineLimit(1).minimumScaleFactor(0.76)
+        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 6)
+        .foregroundColor(.white)
+        .background(Color(white: 0.12).opacity(0.96), in: Capsule())
+        .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+        .offset(x: offset)
+        .opacity(max(0, 1 - Double(abs(offset)) / 310))
+        .simultaneousGesture(DragGesture(minimumDistance: 10)
+            .onChanged { drag in
+                if abs(drag.translation.width) > abs(drag.translation.height) { offset = drag.translation.width }
+            }
+            .onEnded { drag in
+                let dx = drag.translation.width
+                if abs(dx) > abs(drag.translation.height) && (abs(dx) > 58 || abs(drag.predictedEndTranslation.width) > 125) {
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.15)) { offset = dx < 0 ? -500 : 500 }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { vm.resolve(item, open: false) }
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) { offset = 0 }
+                }
+            })
+        .accessibilityAction(.escape) { vm.resolve(item, open: false) }
+    }
+}
+
+private struct AvSiteControls: View {
+    @ObservedObject var vm: AvBrowserStore
+    let host: String
+    private var value: AvSiteRule { vm.rule(host, vm.isPrivate) }
+    private func field<T>(_ key: WritableKeyPath<AvSiteRule, T?>, _ fallback: T) -> Binding<T> {
+        Binding(get: { value[keyPath: key] ?? fallback }, set: { newValue in
+            var updated = value
+            updated[keyPath: key] = newValue
+            vm.setRule(host, updated)
+        })
+    }
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Pop-ups")
+                Spacer()
+                Menu {
+                    Button("Use Browser Default") {
+                        var updated = value
+                        updated.popup = nil
+                        vm.setRule(host, updated)
+                    }
+                    ForEach(AvPopupMode.allCases, id: \.self) { mode in
+                        Button(mode.rawValue) { field(\.popup, vm.popupMode).wrappedValue = mode }
+                    }
+                } label: {
+                    HStack {
+                        Text((value.popup ?? vm.popupMode).rawValue)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption)
+                    }
+                }
+            }
+            Divider()
+            Toggle("Block Ads", isOn: field(\.ads, vm.adBlocker))
+            Toggle("Desktop Site", isOn: field(\.desktop, !vm.isMobileMode))
+            if value != AvSiteRule() {
+                Button("Reset Website Settings") { vm.setRule(host, AvSiteRule()) }.font(.footnote)
+            }
+        }
+    }
+}
+
+private struct AvPermissionsOverlay: View {
+    @ObservedObject var vm: AvBrowserStore
+    @Binding var panel: Bool
+    @Binding var settings: Bool
+    private var host: String { vm.activeTab.hostKey }
+    private var stats: AvCounts { vm.counts[vm.countKey(vm.activeTab)] ?? AvCounts() }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let item = vm.popup, item.source == vm.activeTab.id, item.page == vm.activeTab.pageID,
+               item.host == host {
+                AvPopupPill(vm: vm, item: item).id(item.id).transition(.opacity)
+            } else if panel && !host.isEmpty {
+                VStack(spacing: 12) {
+                    HStack {
+                        Image(systemName: "shield").foregroundColor(.teal)
+                        Text(host).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button { panel = false } label: { Image(systemName: "xmark.circle.fill").font(.title2) }
+                            .accessibilityLabel("Close website settings")
+                    }
+                    Divider()
+                    AvSiteControls(vm: vm, host: host)
+                    Text("\(stats.ads) ads blocked · \(stats.popups) pop-ups blocked")
+                        .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                        .padding(8).background(Color.secondary.opacity(0.1), in: Capsule())
+                    Button { panel = false; settings = true } label: { Label("All Settings", systemImage: "gearshape") }
+                }
+                .padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+                .shadow(color: .black.opacity(0.16), radius: 12)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: vm.popup?.id)
+        .onChange(of: host) { _ in panel = false }
+        .onDisappear { panel = false }
+    }
+}
+
+private struct AvPrivacySettings: View {
+    @ObservedObject var vm: AvBrowserStore
+    @State private var clearing = ""
+    @State private var busy = false
+    var body: some View {
+        Form {
+            Section {
+                ForEach(["History", "Cookies", "Cache"], id: \.self) { name in
+                    Button("Clear \(name)", role: .destructive) { clearing = name }
+                }.disabled(busy)
+                if busy { ProgressView() }
+            } footer: { Text("Applies to normal browsing. Clearing cookies can sign you out of websites.") }
+            Section("Protection") {
+                LabeledContent("Ads Blocked", value: String(vm.blockedAds))
+                LabeledContent("Pop-ups Blocked", value: String(vm.blockedPopups))
+                Button("Reset Counters") { vm.counts.removeAll(); vm.blockedAds = 0; vm.blockedPopups = 0 }
+            }
+        }
+        .navigationTitle("Browsing Data")
+        .confirmationDialog("Clear \(clearing)?", isPresented: Binding(get: { !clearing.isEmpty }, set: { if !$0 { clearing = "" } }), titleVisibility: .visible, presenting: clearing) { name in
+            Button("Clear \(name)", role: .destructive) {
+                if name == "History" {
+                    vm.history.removeAll()
+                    vm.recentlyClosed.removeAll()
+                } else {
+                    busy = true
+                    let types: Set<String> = name == "Cookies" ? [WKWebsiteDataTypeCookies] : [WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache]
+                    WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { busy = false }
+                }
+            }
+        }
+    }
+}
+
+private struct AvSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: AvBrowserStore
+    @State private var search = ""
+    @State private var customize = false
+    @AppStorage("av.search") private var provider = AvSearchProvider.google
+    @AppStorage("cinema.resume") private var resume = true
+    @AppStorage("cinema.next") private var next = false
+    @AppStorage("bar.theme") private var themeName = AvTheme.glass.rawValue
+    private var accent: Color { (AvTheme(rawValue: themeName) ?? .glass).accent }
+    private func matches(_ text: String) -> Bool { search.isEmpty || text.localizedCaseInsensitiveContains(search) }
+
+    private func card(_ title: String, _ status: String, _ symbol: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: symbol).font(.title2).foregroundColor(accent)
+            Text(title).font(.headline)
+            Text(status).font(.footnote).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            .background(accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder private func row<Destination: View>(_ name: String, _ symbol: String, _ color: Color, _ keywords: String = "", @ViewBuilder destination: () -> Destination) -> some View {
+        if matches(name + " " + keywords) {
+            NavigationLink {
+                destination().navigationTitle(name).navigationBarTitleDisplayMode(.inline)
+            } label: {
+                Label {
+                    Text(name)
+                } icon: {
+                    Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                        .frame(width: 29, height: 29).background(color, in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+        }
+    }
+
+    private var browser: some View {
+        Section("Browser") {
+            row("Appearance", "paintpalette.fill", .purple, "theme wallpaper homepage dark toolbar") {
+                Form {
+                    Button("Customize Homepage & Toolbar") { customize = true }
+                    Toggle("Adaptive Dark Mode", isOn: $vm.adaptiveDark)
+                }.sheet(isPresented: $customize) { AvCustomize() }
+            }
+            row("Browsing", "safari", .blue, "mobile desktop search engine") {
+                Form {
+                    Toggle("Mobile Mode", isOn: $vm.isMobileMode)
+                    Picker("Search Engine", selection: $provider) {
+                        ForEach(AvSearchProvider.allCases, id: \.self) { engine in Text(engine.rawValue).tag(engine) }
+                    }
+                }
+            }
+            row("Tabs & Sessions", "square.on.square", .cyan, "restore suspend memory") {
+                Form {
+                    Section {
+                        Toggle("Restore Normal Tabs on Launch", isOn: $vm.restoreSession)
+                        Toggle("Suspend Inactive Tabs", isOn: $vm.suspendTabs)
+                    } footer: { Text("Private tabs are never saved. Suspended pages reload and may lose unsaved changes or navigation history.") }
+                }
+            }
+        }
+    }
+
+    private var privacy: some View {
+        Section("Privacy") {
+            row("Website Permissions", "hand.raised.fill", .green, "pop-ups ads sites") {
+                List {
+                    Section {
+                        let hosts = (vm.isPrivate ? vm.temporary : vm.rules).keys.sorted()
+                        if hosts.isEmpty { Text("No custom permissions").foregroundStyle(.secondary) }
+                        ForEach(hosts, id: \.self) { host in
+                            NavigationLink(host) { Form { AvSiteControls(vm: vm, host: host) }.navigationTitle(host) }
+                                .swipeActions { Button("Reset", role: .destructive) { vm.setRule(host, AvSiteRule()) } }
+                        }
+                    } footer: {
+                        Text(vm.isPrivate ? "Private rules expire when all private tabs close." : "Use the address bar shield to customize a website.")
+                    }
+                }
+            }
+            row("Clear Browsing Data", "trash.fill", .red, "history cookies cache counters") {
+                AvPrivacySettings(vm: vm)
+            }
+        }
+    }
+
+    private var media: some View {
+        Section("Files & Media") {
+            row("Downloads", "arrow.down.to.line", .blue, "PDF") {
+                Form { Toggle("Download PDFs Instead of Viewing", isOn: $vm.downloadPDFs) }
+            }
+            row("Video Player", "play.fill", .purple, "resume next autoplay") {
+                Form {
+                    Toggle("Remember Playback Position", isOn: $resume)
+                    Toggle("Automatically Play Next", isOn: $next)
+                }
+            }
+        }
+
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if matches("Pop-ups Ad Blocker Protection ask allow block") {
+                    HStack(spacing: 10) {
+                        Menu { AvPopupPicker(vm: vm) } label: { card("Pop-ups", vm.popupMode.rawValue, "arrow.up.right.square") }
+                        Button { vm.adBlocker.toggle() } label: { card("Ad Blocker", vm.adBlocker ? "On" : "Off", "shield") }
+                    }.buttonStyle(.plain).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                }
+                browser
+                privacy
+                media
+                Section {
+                    row("About Avenger", "info.circle", .teal, "version build VLC") {
+                        Form {
+                            LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-")
+                            LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-")
+                            #if canImport(VLCKitSPM)
+                            LabeledContent("Media Engine", value: "VLCKit")
+                            #endif
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .searchable(text: $search, prompt: "Search Settings")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }.tint(accent)
+    }
+}
+
 
 private struct AvScreenshotPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -3048,7 +3516,7 @@ private struct AvTabSwitcher: View {
                         Button { onSettings() } label: { Label("Settings", systemImage: "gearshape") }
                         Divider()
                         Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker", systemImage: "shield.lefthalf.filled") }
-                        Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker", systemImage: "hand.raised.fill") }
+                AvPopupPicker(vm: vm)
                         Toggle(isOn: $vm.isMobileMode) { Label("Mobile Mode", systemImage: "iphone") }
                         Toggle(isOn: $vm.adaptiveDark) { Label("Adaptive Dark Mode", systemImage: "circle.lefthalf.filled") }
                         Divider()
@@ -4166,7 +4634,7 @@ final class AvSuggestionEngine: ObservableObject {
         }
 
         // Private tabs remain strictly local-only (no live keystrokes sent to Google)
-        guard !isPrivate else { return }
+        guard !isPrivate, AvSearchProvider.current == .google else { return }
 
         fetchTask = Task {
             try? await Task.sleep(nanoseconds: 180_000_000)
@@ -4188,7 +4656,7 @@ final class AvSuggestionEngine: ObservableObject {
                     AvAddressSuggestion(
                         id: "web_\(clean.lowercased())",
                         title: clean,
-                        subtitle: "Search Google",
+                        subtitle: "Search " + AvSearchProvider.current.rawValue,
                         fillText: clean,
                         target: clean,
                         kind: .webCompletion
@@ -4788,6 +5256,7 @@ struct ContentView: View {
     @State private var showAddFav = false
     @State private var showShare = false
     @State private var showDownloads = false
+    @State private var sitePanel = false
     @State private var showSettings = false
     @State private var isCapturing = false
     @State private var expFile: AvExportURL?
@@ -4801,6 +5270,11 @@ struct ContentView: View {
         _vm = StateObject(wrappedValue: AvBrowserStore(dl: manager))
     }
 
+    private var permissionControls: some View {
+        AvPermissionsOverlay(vm: vm, panel: $sitePanel, settings: $showSettings)
+            .padding(.horizontal, 12)
+            .id(vm.activeTab.id)
+    }
     private var compactPill: Bool { !vm.activeTab.isStartPage && !focused && (kb.isVisible || vm.activeTab.isScrolledCompact) }
     private var dlCompleteBinding: Binding<Bool> { Binding(get: { dl.promptSaveItem != nil }, set: { if !$0 { dl.promptSaveItem = nil } }) }
 
@@ -4862,6 +5336,7 @@ struct ContentView: View {
                         .padding(.horizontal, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                    if !barAtTop && !focused && !showTabs { permissionControls }
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; if kb.isVisible { focused = true; addr = vm.activeTab.urlString } } label: {
                             Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(ink).lineLimit(1).padding(.horizontal, 18).frame(height: 36).background { theme.surface.clipShape(Capsule()) }.shadow(radius: 4)
@@ -4869,7 +5344,7 @@ struct ContentView: View {
                     } else {
                         bottomBar.padding(.horizontal, 14).padding(.vertical, 5)
                     }
-                    if barAtTop { Spacer() }
+                    if barAtTop { if !focused && !showTabs { permissionControls }; Spacer() }
                 }
                 .opacity(switcherVisible ? 0 : 1)
                 .allowsHitTesting(!showTabs)
@@ -5008,8 +5483,8 @@ struct ContentView: View {
                     ).frame(height: 36)
                 } else {
                     if !vm.activeTab.isStartPage {
-                        Button { showSettings = true } label: {
-                            Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "shield")
+                        Button { sitePanel.toggle() } label: {
+                            Image(systemName: vm.activeTab.isAdBlock ? "shield.lefthalf.filled" : "shield")
                                 .frame(width: 44, height: 44)
                         }.accessibilityLabel("Protection settings")
                     }
@@ -5127,7 +5602,7 @@ struct ContentView: View {
             }
             Section("Protection") {
                 Toggle(isOn: $vm.adBlocker) { Label("Ad Blocker", systemImage: "shield.lefthalf.filled") }
-                Toggle(isOn: $vm.popUpBlocker) { Label("Pop-Up Blocker", systemImage: "hand.raised.fill") }
+                AvPopupPicker(vm: vm)
                 Button { showSettings = true } label: { Label("Browser Settings", systemImage: "gearshape") }
             }
             Divider()
