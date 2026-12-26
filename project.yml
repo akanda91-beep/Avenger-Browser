@@ -1,6 +1,14 @@
 name: DesktopBrowser
 options:
   bundleIdPrefix: com.desktopbrowser
+  preGenCommand: |
+    set -eu
+    icon="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+    dimensions=$(sips -g pixelWidth -g pixelHeight "$icon" | awk '/pixelWidth:|pixelHeight:/ { print $2 }' | paste -sd x -)
+    if [ "$dimensions" != "1024x1024" ]; then
+      cp -n "$icon" Resources/AppIcon-original.png
+      sips -s format png -z 1024 1024 "$icon" --out "$icon"
+    fi
   deploymentTarget:
     iOS: "16.0"
 
@@ -17,6 +25,8 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: VLCKitSPM
         product: VLCKitSPM
