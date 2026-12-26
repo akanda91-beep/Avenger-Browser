@@ -13,6 +13,9 @@ options:
     iOS: "16.0"
 
 packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.21
   VLCKitSPM:
     url: https://github.com/tylerjonesio/vlckit-spm
     from: 3.6.0
@@ -28,6 +31,8 @@ targets:
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
+      - package: ZIPFoundation
+        product: ZIPFoundation
       - package: VLCKitSPM
         product: VLCKitSPM
     info:
