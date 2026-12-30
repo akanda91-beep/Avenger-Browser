@@ -2,7 +2,8 @@ name: Build Unsigned iOS IPA
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, codex/avenger-upgrade-test ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -12,6 +13,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Test browser policies and validate release scripts
+        run: |
+          bash -n Scripts/signed-release.sh
+          swiftc Sources/AvPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/av-policy"
+          "$RUNNER_TEMP/av-policy"
+          node Tests/check.mjs
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -23,11 +31,24 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Resolve and retain package revisions
+        run: |
+          xcodebuild -resolvePackageDependencies -project DesktopBrowser.xcodeproj -scheme DesktopBrowser -derivedDataPath build
+          cp DesktopBrowser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved build/Package.resolved
+          python3 Scripts/check-packages.py build/Package.resolved
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: resolved-dependencies
+          path: build/Package.resolved
+          if-no-files-found: error
+
       - name: Build unsigned Release app
         run: |
           xcodebuild \
             -project DesktopBrowser.xcodeproj \
             -scheme DesktopBrowser \
+            -disableAutomaticPackageResolution \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \

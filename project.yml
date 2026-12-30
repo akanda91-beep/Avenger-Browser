@@ -18,7 +18,7 @@ packages:
     exactVersion: 0.9.21
   VLCKitSPM:
     url: https://github.com/tylerjonesio/vlckit-spm
-    from: 3.6.0
+    exactVersion: 3.6.0
 
 targets:
   DesktopBrowser:
@@ -51,8 +51,6 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryAddUsageDescription: "Avenger Browser needs permission to save downloaded pictures and full webpage screenshots to your Photos gallery."
@@ -64,4 +62,3 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ENABLE_BITCODE: "NO"
-        CODE_SIGNING_ALLOWED: "NO"

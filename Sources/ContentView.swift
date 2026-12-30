@@ -135,10 +135,12 @@ struct AvScreenshotResult: Identifiable {
     let pageTitle: String
     var savedToPhotos: Bool
     var statusText: String
+    var temporary = false
 }
 
 enum AvStartSection: Int, CaseIterable {
     case favorites = 0, bookmarks, readingList, history, downloads
+    var label: String { ["Favorites", "Bookmarks", "Reading List", "History", "Downloads"][rawValue] }
     var iconName: String {
         switch self {
         case .favorites: return "square.grid.3x3.fill"
@@ -385,7 +387,7 @@ private enum AvScripts {
     private static let capGuard = "if(location.protocol==='about:'||/(^|\\.)(challenges\\.cloudflare\\.com|hcaptcha\\.com|arkoselabs\\.com|funcaptcha\\.com|recaptcha\\.net)$/i.test(location.hostname||'')||(location.pathname||'').indexOf('/cdn-cgi/')===0||(location.pathname||'').indexOf('/recaptcha/')!==-1)return;"
 
     static let fullscreenJS = "(function(){" + capGuard + #"""
-    if(window.__avFS)return;window.__avFS=1;var oR=Element.prototype.requestFullscreen,oW=Element.prototype.webkitRequestFullscreen;try{Object.defineProperty(Document.prototype,'fullscreenEnabled',{get:function(){return true},configurable:true});Object.defineProperty(Document.prototype,'webkitFullscreenEnabled',{get:function(){return true},configurable:true})}catch(e){}function bv(r){var s=(r&&r.querySelectorAll)?r:document,vs=Array.from(s.querySelectorAll('video'));if(!vs.length&&s!==document)vs=Array.from(document.querySelectorAll('video'));var b=null,ms=-1;vs.forEach(function(v){var q=v.getBoundingClientRect(),a=q.width*q.height,ad=!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads')),sc=a+(!v.paused?2e6:0)-(ad?5e6:0);if(a>4e3&&sc>ms){ms=sc;b=v}});return b||vs[0]||null}function ef(el){var v=(el&&el.tagName==='VIDEO')?el:bv(el);if(v&&typeof v.webkitEnterFullscreen==='function'){try{v.webkitEnterFullscreen();return Promise.resolve()}catch(e){}}if(oR&&el){try{var p=oR.call(el);return p&&p.then?p:Promise.resolve()}catch(e){}}if(oW&&el){try{oW.call(el);return Promise.resolve()}catch(e){}}return Promise.resolve()}try{Element.prototype.requestFullscreen=function(){return ef(this)};Element.prototype.webkitRequestFullscreen=function(){return ef(this)}}catch(e){}window.__avengerEnterVideoFullscreen=function(){ef(document)};document.addEventListener('click',function(e){try{var t=e.target;if(!t||!t.closest||!t.closest('.ytp-fullscreen-button,.vjs-fullscreen-control,.jw-icon-fullscreen,.plyr__control[data-plyr="fullscreen"],button[aria-label*="full screen" i],button[title*="full screen" i],button[aria-label*="fullscreen" i]'))return;var v=bv(document);if(v&&typeof v.webkitEnterFullscreen==='function'){e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();try{v.webkitEnterFullscreen()}catch(r){ef(v)}}}catch(r){}},true);setInterval(function(){document.querySelectorAll('video').forEach(function(v){v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','')});document.querySelectorAll('iframe').forEach(function(f){f.setAttribute('allowfullscreen','true');f.setAttribute('webkitallowfullscreen','true');var a=f.getAttribute('allow')||'';if(a.indexOf('fullscreen')<0)f.setAttribute('allow',a?a+'; fullscreen':'fullscreen; autoplay; picture-in-picture')})},1500)})();
+    if(window.__avFS)return;window.__avFS=1;var oR=Element.prototype.requestFullscreen,oW=Element.prototype.webkitRequestFullscreen;try{Object.defineProperty(Document.prototype,'fullscreenEnabled',{get:function(){return true},configurable:true});Object.defineProperty(Document.prototype,'webkitFullscreenEnabled',{get:function(){return true},configurable:true})}catch(e){}function bv(r){var s=(r&&r.querySelectorAll)?r:document,vs=Array.from(s.querySelectorAll('video'));if(!vs.length&&s!==document)vs=Array.from(document.querySelectorAll('video'));var b=null,ms=-1;vs.forEach(function(v){var q=v.getBoundingClientRect(),a=q.width*q.height,ad=!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads')),sc=a+(!v.paused?2e6:0)-(ad?5e6:0);if(a>4e3&&sc>ms){ms=sc;b=v}});return b||vs[0]||null}function ef(el){var v=(el&&el.tagName==='VIDEO')?el:bv(el);if(v&&typeof v.webkitEnterFullscreen==='function'){try{v.webkitEnterFullscreen();return Promise.resolve()}catch(e){}}if(oR&&el){try{var p=oR.call(el);return p&&p.then?p:Promise.resolve()}catch(e){}}if(oW&&el){try{oW.call(el);return Promise.resolve()}catch(e){}}return Promise.resolve()}try{Element.prototype.requestFullscreen=function(){return ef(this)};Element.prototype.webkitRequestFullscreen=function(){return ef(this)}}catch(e){}window.__avengerEnterVideoFullscreen=function(){ef(document)};document.addEventListener('click',function(e){try{var t=e.target;if(!t||!t.closest||!t.closest('.ytp-fullscreen-button,.vjs-fullscreen-control,.jw-icon-fullscreen,.plyr__control[data-plyr="fullscreen"],button[aria-label*="full screen" i],button[title*="full screen" i],button[aria-label*="fullscreen" i]'))return;var v=bv(document);if(v&&typeof v.webkitEnterFullscreen==='function'){e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();try{v.webkitEnterFullscreen()}catch(r){ef(v)}}}catch(r){}},true);setInterval(function(){if(document.hidden)return;document.querySelectorAll('video').forEach(function(v){v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','')});document.querySelectorAll('iframe').forEach(function(f){f.setAttribute('allowfullscreen','true');f.setAttribute('webkitallowfullscreen','true');var a=f.getAttribute('allow')||'';if(a.indexOf('fullscreen')<0)f.setAttribute('allow',a?a+'; fullscreen':'fullscreen; autoplay; picture-in-picture')})},1500)})();
     """#
 
     static let universalDLJS = "(function(){" + capGuard + #"""
@@ -422,7 +424,7 @@ private enum AvScripts {
     """#
 
     static let adBlockJS = "(function(){" + capGuard + #"""
-    if(window.__avA)return;window.__avA=1;function n(){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedAd'})}catch(e){}}var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads_"],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker,iframe[src*="doubleclick"],iframe[src*="exoclick"],iframe[src*="juicyads"],iframe[src*="adsterra"],iframe[src*="popads"]{display:none!important;visibility:hidden!important;height:0!important}';(document.head||document.documentElement).appendChild(s);setInterval(function(){try{['.ytp-ad-skip-button','.ytp-ad-skip-button-modern','.ytp-skip-ad-button','button[class*="skip-ad"]','.videoAdUiSkipButton'].forEach(function(sel){document.querySelectorAll(sel).forEach(function(b){if(b&&b.offsetParent!==null){b.click();n()}})});var y=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting');if(y){var v=y.querySelector('video');if(v){v.muted=true;if(isFinite(v.duration)&&v.duration>0)v.currentTime=v.duration;else v.playbackRate=16;n()}}var m=document.querySelector('ytd-enforcement-message-view-model');if(m){var d=m.closest('tp-yt-paper-dialog');if(d)d.remove();var mv=document.querySelector('video');if(mv&&mv.paused)mv.play().catch(function(){})}}catch(e){}},500)})();
+    if(window.__avA)return;window.__avA=1;function n(){try{window.webkit.messageHandlers.avengerVideo.postMessage({type:'blockedAd'})}catch(e){}}var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads_"],.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,#player-ads,#masthead-ad,.ad-banner,.video-ads,.vast-blocker,iframe[src*="doubleclick"],iframe[src*="exoclick"],iframe[src*="juicyads"],iframe[src*="adsterra"],iframe[src*="popads"]{display:none!important;visibility:hidden!important;height:0!important}';(document.head||document.documentElement).appendChild(s);setInterval(function(){if(document.hidden)return;try{['.ytp-ad-skip-button','.ytp-ad-skip-button-modern','.ytp-skip-ad-button','button[class*="skip-ad"]','.videoAdUiSkipButton'].forEach(function(sel){document.querySelectorAll(sel).forEach(function(b){if(b&&b.offsetParent!==null){b.click();n()}})});var y=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting');if(y){var v=y.querySelector('video');if(v){v.muted=true;if(isFinite(v.duration)&&v.duration>0)v.currentTime=v.duration;else v.playbackRate=16;n()}}var m=document.querySelector('ytd-enforcement-message-view-model');if(m){var d=m.closest('tp-yt-paper-dialog');if(d)d.remove();var mv=document.querySelector('video');if(mv&&mv.paused)mv.play().catch(function(){})}}catch(e){}},500)})();
     """#
 
     static let snifferJS = "(function(){" + capGuard + #"""
@@ -430,7 +432,7 @@ private enum AvScripts {
     """#
 
     static let videoOverlayJS = "(function(){" + capGuard + #"""
-    if(window.__avO)return;window.__avO=1;var wid='__avenger_floating_dl_wrap',av=null;function ia(v){try{return!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads,[class*="preroll"],[id*="preroll"],[class*="vast-"]'))}catch(e){return false}}function ip(v){try{var cs=getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.1)return false;var r=v.getBoundingClientRect();if(r.width<180||r.height<100||r.bottom<=40||r.top>=innerHeight-40)return false;var d=(v.duration&&isFinite(v.duration))?v.duration:0;if(v.muted&&v.loop&&!v.controls&&(d===0||d<18))return false;return(v.videoWidth>=160&&v.videoHeight>=90)||((v.readyState>=2||v.currentTime>0||!v.paused)&&!!(v.currentSrc||v.src||v.querySelector('source[src]')))}catch(e){return false}}function sc(){try{if(window.ytInitialPlayerResponse&&window.__avYT)window.__avYT(window.ytInitialPlayerResponse)}catch(e){}try{if(performance&&performance.getEntriesByType)performance.getEntriesByType('resource').slice(-60).forEach(function(e){var m=e&&e.name&&window.__avClassify?window.__avClassify(e.name):null;if(m&&window.__avReport)window.__avReport(m.url,m.quality,m.format,document.title,e.decodedBodySize||e.encodedBodySize||e.transferSize||0,0,false)})}catch(e){}var b=null,ms=-1;Array.from(document.querySelectorAll('video')).forEach(function(v){try{var d=(v.duration&&isFinite(v.duration))?v.duration:0,ab=ia(v),sr=[];if(v.currentSrc)sr.push({s:v.currentSrc,l:v.videoHeight?v.videoHeight+'p':''});if(v.src)sr.push({s:v.src,l:v.videoHeight?v.videoHeight+'p':''});v.querySelectorAll('source').forEach(function(x){if(x.src)sr.push({s:x.src,l:x.getAttribute('label')||x.getAttribute('size')||''})});sr.forEach(function(it){if(it.s&&it.s.indexOf('blob:')!==0&&window.__avReport){var c=window.__avClassify?window.__avClassify(it.s):null;window.__avReport(it.s,it.l||(c?c.quality:'Direct Video'),c?c.format:(it.s.toLowerCase().indexOf('.m3u8')>-1?'HLS':'MP4'),document.title,0,d,ab)}});if(ip(v)){var r=v.getBoundingClientRect(),q=(r.width*r.height)+(!v.paused?2e6:0)+(d>=30?3e6:0)-(ab?6e6:0);if(q>ms){ms=q;b=v}}}catch(e){}});av=b;if(window.top===window)rb(b)}window.__avengerResetAndRescan=function(){if(window.__avClearSeen)window.__avClearSeen();sc();document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow.postMessage({__avRescan:true},'*')}catch(e){}})};addEventListener('message',function(e){if(e&&e.data&&e.data.__avRescan)window.__avengerResetAndRescan()});function mb(h,t,c){var b=document.createElement('button');b.type='button';b.title=t;b.innerHTML=h;b.style.cssText='display:inline-flex;align-items:center;justify-content:center;'+(c?'width:32px;height:32px;font-size:14px;':'padding:6px 13px;font-size:13px;')+'border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.84);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-family:-apple-system,sans-serif;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,0.45);cursor:pointer';return b}function eb(){var w=document.getElementById(wid);if(w)return w;w=document.createElement('div');w.id=wid;w.style.cssText='position:fixed;z-index:2147483647;display:none;align-items:center;gap:6px;user-select:none';var dl=mb('<span style="font-size:14px;margin-right:4px">&#8595;</span>Download','Download Video',false);dl.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();sc();if(window.__avPost)window.__avPost({type:'openPicker',title:document.title||'Video',videoHeight:(av&&av.videoHeight)||0,activeSrc:(av&&(av.currentSrc||av.src))||'',activeDuration:(av&&isFinite(av.duration))?av.duration:0})},true);var rf=mb('&#8635;','Refresh video (skip ad)',true);rf.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();rf.innerHTML='&#10003;';if(window.__avPost)window.__avPost({type:'clearStreams'});setTimeout(function(){window.__avengerResetAndRescan();setTimeout(function(){rf.innerHTML='&#8635;'},650)},120)},true);var fs=mb('&#9974;','Full-Screen Video',true);fs.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen()},true);w.appendChild(dl);w.appendChild(rf);w.appendChild(fs);(document.body||document.documentElement).appendChild(w);return w}function rb(v){var w=eb();if(!v||document.fullscreenElement||document.webkitFullscreenElement){w.style.display='none';return}var r=v.getBoundingClientRect();w.style.top=(r.top<46?Math.max(8,r.top+10):Math.max(8,r.top-38))+'px';w.style.right=Math.max(10,innerWidth-r.right+10)+'px';w.style.display='inline-flex'}setInterval(sc,1000);addEventListener('scroll',sc,{passive:true});document.addEventListener('play',sc,true);document.addEventListener('canplay',sc,true);sc()})();
+    if(window.__avO)return;window.__avO=1;var wid='__avenger_floating_dl_wrap',av=null;function ia(v){try{return!!(v.closest&&v.closest('.ad-showing,.ad-interrupting,.video-ads,[class*="preroll"],[id*="preroll"],[class*="vast-"]'))}catch(e){return false}}function ip(v){try{var cs=getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.1)return false;var r=v.getBoundingClientRect();if(r.width<180||r.height<100||r.bottom<=40||r.top>=innerHeight-40)return false;var d=(v.duration&&isFinite(v.duration))?v.duration:0;if(v.muted&&v.loop&&!v.controls&&(d===0||d<18))return false;return(v.videoWidth>=160&&v.videoHeight>=90)||((v.readyState>=2||v.currentTime>0||!v.paused)&&!!(v.currentSrc||v.src||v.querySelector('source[src]')))}catch(e){return false}}function sc(){try{if(window.ytInitialPlayerResponse&&window.__avYT)window.__avYT(window.ytInitialPlayerResponse)}catch(e){}try{if(performance&&performance.getEntriesByType)performance.getEntriesByType('resource').slice(-60).forEach(function(e){var m=e&&e.name&&window.__avClassify?window.__avClassify(e.name):null;if(m&&window.__avReport)window.__avReport(m.url,m.quality,m.format,document.title,e.decodedBodySize||e.encodedBodySize||e.transferSize||0,0,false)})}catch(e){}var b=null,ms=-1;Array.from(document.querySelectorAll('video')).forEach(function(v){try{var d=(v.duration&&isFinite(v.duration))?v.duration:0,ab=ia(v),sr=[];if(v.currentSrc)sr.push({s:v.currentSrc,l:v.videoHeight?v.videoHeight+'p':''});if(v.src)sr.push({s:v.src,l:v.videoHeight?v.videoHeight+'p':''});v.querySelectorAll('source').forEach(function(x){if(x.src)sr.push({s:x.src,l:x.getAttribute('label')||x.getAttribute('size')||''})});sr.forEach(function(it){if(it.s&&it.s.indexOf('blob:')!==0&&window.__avReport){var c=window.__avClassify?window.__avClassify(it.s):null;window.__avReport(it.s,it.l||(c?c.quality:'Direct Video'),c?c.format:(it.s.toLowerCase().indexOf('.m3u8')>-1?'HLS':'MP4'),document.title,0,d,ab)}});if(ip(v)){var r=v.getBoundingClientRect(),q=(r.width*r.height)+(!v.paused?2e6:0)+(d>=30?3e6:0)-(ab?6e6:0);if(q>ms){ms=q;b=v}}}catch(e){}});av=b;if(window.top===window)rb(b)}window.__avengerResetAndRescan=function(){if(window.__avClearSeen)window.__avClearSeen();sc();document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow.postMessage({__avRescan:true},'*')}catch(e){}})};addEventListener('message',function(e){if(e&&e.data&&e.data.__avRescan)window.__avengerResetAndRescan()});function mb(h,t,c){var b=document.createElement('button');b.type='button';b.title=t;b.innerHTML=h;b.style.cssText='display:inline-flex;align-items:center;justify-content:center;'+(c?'width:32px;height:32px;font-size:14px;':'padding:6px 13px;font-size:13px;')+'border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.84);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-family:-apple-system,sans-serif;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,0.45);cursor:pointer';return b}function eb(){var w=document.getElementById(wid);if(w)return w;w=document.createElement('div');w.id=wid;w.style.cssText='position:fixed;z-index:2147483647;display:none;align-items:center;gap:6px;user-select:none';var dl=mb('<span style="font-size:14px;margin-right:4px">&#8595;</span>Download','Download Video',false);dl.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();sc();if(window.__avPost)window.__avPost({type:'openPicker',title:document.title||'Video',videoHeight:(av&&av.videoHeight)||0,activeSrc:(av&&(av.currentSrc||av.src))||'',activeDuration:(av&&isFinite(av.duration))?av.duration:0})},true);var rf=mb('&#8635;','Refresh video (skip ad)',true);rf.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();rf.innerHTML='&#10003;';if(window.__avPost)window.__avPost({type:'clearStreams'});setTimeout(function(){window.__avengerResetAndRescan();setTimeout(function(){rf.innerHTML='&#8635;'},650)},120)},true);var fs=mb('&#9974;','Full-Screen Video',true);fs.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen()},true);w.appendChild(dl);w.appendChild(rf);w.appendChild(fs);(document.body||document.documentElement).appendChild(w);return w}function rb(v){var w=eb();if(!v||document.fullscreenElement||document.webkitFullscreenElement){w.style.display='none';return}var r=v.getBoundingClientRect();w.style.top=(r.top<46?Math.max(8,r.top+10):Math.max(8,r.top-38))+'px';w.style.right=Math.max(10,innerWidth-r.right+10)+'px';w.style.display='inline-flex'}var queued=false;function schedule(){if(queued||document.hidden)return;queued=true;setTimeout(function(){queued=false;if(!document.hidden)sc()},120)}setInterval(function(){if(!document.hidden&&document.querySelector("video"))schedule()},4000);addEventListener("scroll",schedule,{passive:true});document.addEventListener("visibilitychange",schedule);document.addEventListener("play",schedule,true);document.addEventListener("canplay",schedule,true);document.addEventListener("loadedmetadata",schedule,true);schedule()})();
     """#
 
     static let darkOnJS = "(function(){" + capGuard + #"""
@@ -562,14 +564,19 @@ private struct AvBypass {
 private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
     private let lock = NSLock()
     private var fileURL: URL?, fh: FileHandle?, session: URLSession?, cont: CheckedContinuation<Void, Error>?
+    private var validator: String?
     private var offset: Int64 = 0, written: Int64 = 0, expected: Int64 = 0, lastBytes: Int64 = 0
     private var lastTime = Date(), checked = false, done = false, customErr: Error?, cb: ((Int64, Int64, Double) -> Void)?
 
     func stream(_ base: URLRequest, to url: URL, cb: @escaping (Int64, Int64, Double) -> Void) async throws {
         fileURL = url; self.cb = cb; done = false; customErr = nil
-        let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        let marker = url.appendingPathExtension("etag")
+        validator = try? String(contentsOf: marker, encoding: .utf8)
+        let sz: Int64 = validator == nil ? 0 : ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0)
         offset = sz; written = sz; lastBytes = sz; checked = sz > 0; lastTime = Date()
-        var req = base; if sz > 0 { req.setValue("bytes=\(sz)-", forHTTPHeaderField: "Range") }
+        var req = base
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if sz > 0 { req.setValue(validator, forHTTPHeaderField: "If-Range"); req.setValue("bytes=\(sz)-", forHTTPHeaderField: "Range") }
         let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 3600; cfg.waitsForConnectivity = false
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil); session = s
         let transfer = s.dataTask(with: req)
@@ -589,25 +596,45 @@ private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
         } onCancel: { transfer.cancel() }
     }
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive resp: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let h = resp as? HTTPURLResponse else { completionHandler(.allow); return }
+        guard let h = resp as? HTTPURLResponse else { completionHandler(.cancel); return }
         if AvMediaValidator.isBadMime(h.value(forHTTPHeaderField: "Content-Type") ?? resp.mimeType) {
             lock.lock(); customErr = AvDLError.bad("Server sent HTML instead of video."); lock.unlock(); completionHandler(.cancel); return
         }
-        if h.statusCode == 416 { lock.lock(); let ok = offset > 0; lock.unlock(); if ok { completionHandler(.cancel); finish(nil); return } }
-        guard (200...299).contains(h.statusCode) else { lock.lock(); customErr = AvDLError.http(h.statusCode); lock.unlock(); completionHandler(.cancel); return }
-        lock.lock(); defer { lock.unlock() }; guard let u = fileURL else { completionHandler(.cancel); return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let u = fileURL else { completionHandler(.cancel); return }
+        let marker = u.appendingPathExtension("etag")
+        let tag = h.value(forHTTPHeaderField: "ETag")
         do {
-            if h.statusCode == 206 && offset > 0 {
-                if let r = h.value(forHTTPHeaderField: "Content-Range"), let t = r.split(separator: "/").last, let v = Int64(t) { expected = v }
-                else if h.expectedContentLength > 0 { expected = offset + h.expectedContentLength }
-                if !FileManager.default.fileExists(atPath: u.path) { FileManager.default.createFile(atPath: u.path, contents: nil) }
-                let handle = try FileHandle(forWritingTo: u); try handle.seekToEnd(); fh = handle
-            } else {
-                FileManager.default.createFile(atPath: u.path, contents: nil); fh = try FileHandle(forWritingTo: u)
-                offset = 0; written = 0; lastBytes = 0; checked = false; expected = max(0, h.expectedContentLength)
+            switch h.statusCode {
+            case 206:
+                guard offset > 0, let validator, tag == validator,
+                      let total = AvPolicy.completeRange(h.value(forHTTPHeaderField: "Content-Range"),
+                                                         offset: offset, length: h.expectedContentLength) else {
+                    throw AvDLError.http(206)
+                }
+                let handle = try FileHandle(forWritingTo: u)
+                fh = handle
+                guard try handle.seekToEnd() == UInt64(offset) else { throw AvDLError.http(206) }
+                expected = total
+            case 200:
+                if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
+                try Data().write(to: u, options: .atomic)
+                fh = try FileHandle(forWritingTo: u)
+                offset = 0; written = 0; lastBytes = 0; checked = false
+                expected = max(0, h.expectedContentLength)
+                if let tag, tag.hasPrefix("\""), tag.hasSuffix("\"") {
+                    try? tag.write(to: marker, atomically: true, encoding: .utf8)
+                }
+            default:
+                throw AvDLError.http(h.statusCode)
             }
             completionHandler(.allow)
-        } catch { completionHandler(.cancel) }
+        } catch {
+            if h.statusCode == 416 || h.statusCode == 206 { try? FileManager.default.removeItem(at: marker) }
+            customErr = error
+            completionHandler(.cancel)
+        }
     }
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
@@ -620,9 +647,15 @@ private final class AvStreamWriter: NSObject, URLSessionDataDelegate {
     }
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError err: Error?) { lock.lock(); let c = customErr; lock.unlock(); finish(c ?? err) }
     private func finish(_ err: Error?) {
-        lock.lock(); if done { lock.unlock(); return }; done = true; try? fh?.close(); fh = nil
+        lock.lock(); if done { lock.unlock(); return }; done = true
+        var failure = err
+        do { try fh?.close() } catch { failure = error }
+        fh = nil
+        if failure == nil && (written == 0 || (expected > 0 && written != expected)) {
+            failure = URLError(.networkConnectionLost)
+        }
         let c = cont; cont = nil; let s = session; session = nil; lock.unlock(); s?.finishTasksAndInvalidate()
-        if let e = err { c?.resume(throwing: e) } else { c?.resume(returning: ()) }
+        if let e = failure { c?.resume(throwing: e) } else { c?.resume(returning: ()) }
     }
 }
 
@@ -708,6 +741,11 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         let path = monitor.currentPath
         return path.isConstrained ? 2 : (path.isExpensive ? 3 : 6)
     }
+    func canRelease(_ view: WKWebView?) -> Bool {
+        guard let view else { return false }
+        if pending?.store === view.configuration.websiteDataStore { return false }
+        return wkDLs.isEmpty && !items.contains { $0.engine == .wkDownload && $0.status == .downloading }
+    }
     private func scheduleQueue() {
         guard !scheduled else { return }
         scheduled = true
@@ -718,7 +756,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
     private func drainQueue() {
-        guard pathReady, isOnline, !wifiOnly || onWiFi else { return }
+        guard !reconciling, pathReady, isOnline, !wifiOnly || onWiFi else { return }
         let running = items.filter { $0.managed && [.downloading, .merging, .converting].contains($0.status) }.count
         let queue = items.reversed().filter { $0.status == .queued && videoTasks[$0.id] == nil }
         for item in queue.prefix(max(0, limit - running)) { launch(item.id) }
@@ -907,8 +945,11 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private var wkDest: [ObjectIdentifier: URL] = [:]
 
 
+    static let shared = AvDownloadManager()
+    static let backgroundID = "com.desktopbrowser.app.bgdl"
+    private var reconciling = true
     private lazy var bgSession: URLSession = {
-        let c = URLSessionConfiguration.background(withIdentifier: "com.desktopbrowser.app.bgdl")
+        let c = URLSessionConfiguration.background(withIdentifier: Self.backgroundID)
         c.isDiscretionary = false; c.sessionSendsLaunchEvents = true; c.timeoutIntervalForResource = 7200
         return URLSession(configuration: c, delegate: self, delegateQueue: nil)
     }()
@@ -947,18 +988,24 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         if !FileManager.default.fileExists(atPath: d.path) { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
         return d
     }
-    var partDir: URL {
-        let d = dlDir.appendingPathComponent("Partials", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: d.path) { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
-        return d
-    }
+    private(set) lazy var partDir: URL = {
+        let fm = FileManager.default
+        let old = dlDir.appendingPathComponent("Partials", isDirectory: true)
+        let target = AvRecords.directory.appendingPathComponent("Partials", isDirectory: true)
+        if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: target.path) {
+            do { try fm.moveItem(at: old, to: target) } catch { return old }
+        }
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        return target
+    }()
     var videoPlaylist: [URL] {
         items.filter { $0.category == .video && $0.status == .completed }.map { fileURL(for: $0) }
     }
     var activeCount: Int { items.filter { [.downloading,.merging,.converting,.waitingForNetwork].contains($0.status) }.count }
 
     override init() {
-        super.init(); load(); rescan()
+        super.init(); AvRecords.removeStalePreviews(); _ = partDir; load(); rescan()
+        reconnect()
         monitor.pathUpdateHandler = { [weak self] p in
             let on = (p.status == .satisfied)
             DispatchQueue.main.async {
@@ -1067,6 +1114,50 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
 
+    // Caller holds mapLock. A completion can precede getAllTasks on relaunch.
+    private func restoreMapping(_ task: URLSessionDownloadTask) -> UUID? {
+        if let id = bgMap[task.taskIdentifier] { return id }
+        guard let description = task.taskDescription, let id = UUID(uuidString: description),
+              bgTasks[id] == nil else { return nil }
+        bgMap[task.taskIdentifier] = id
+        bgTasks[id] = task
+        return id
+    }
+
+    private func reconnect() {
+        bgSession.getAllTasks { tasks in
+            DispatchQueue.main.async {
+                for case let task as URLSessionDownloadTask in tasks {
+                    guard task.state == .running || task.state == .suspended else { continue }
+                    guard let uuid = task.taskDescription, let id = UUID(uuidString: uuid),
+                          let i = self.items.firstIndex(where: { $0.id == id }),
+                          ![.completed, .cancelled].contains(self.items[i].status) else {
+                        task.taskDescription = nil
+                        task.cancel()
+                        continue
+                    }
+                    self.mapLock.lock()
+                    let mapped = self.restoreMapping(task)
+                    self.mapLock.unlock()
+                    guard mapped == id else { task.taskDescription = nil; task.cancel(); continue }
+                    self.items[i].status = .downloading
+                    self.items[i].statusNote = nil
+                    if task.state == .suspended { task.resume() }
+                }
+                self.reconciling = false
+                self.scheduleQueue()
+            }
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DispatchQueue.main.async {
+            self.save()
+            AvRecords.flush()
+            AvBackgroundEvents.finish()
+        }
+    }
+
     private func launchBG(_ item: AvDownloadItem, resumeData: Data?) {
         let id = item.id
         let store = sourceStore(id)
@@ -1098,6 +1189,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         if let rd = resumeData {
             let t = bgSession.downloadTask(withResumeData: rd)
+            t.taskDescription = id.uuidString
             mapLock.lock(); bgMap[t.taskIdentifier] = id; bgTasks[id] = t; mapLock.unlock(); t.resume(); return
         }
         guard let u = URL(string: item.sourceURL) else { return }
@@ -1107,6 +1199,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             await MainActor.run {
                 guard !Task.isCancelled, self.items.contains(where: { $0.id == id && $0.status == .downloading }) else { return }
                 let t = self.bgSession.downloadTask(with: req)
+                t.taskDescription = id.uuidString
                 self.mapLock.lock(); self.bgMap[t.taskIdentifier] = id; self.bgTasks[id] = t; self.mapLock.unlock(); t.resume()
             }
         }
@@ -1130,11 +1223,12 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) {
-        mapLock.lock(); let id = bgMap[downloadTask.taskIdentifier]; mapLock.unlock()
+        mapLock.lock(); let id = restoreMapping(downloadTask); mapLock.unlock()
         guard let id = id else { return }
         let tmp = partDir.appendingPathComponent("fin_\(id.uuidString)_\(downloadTask.taskIdentifier).tmp"); try? FileManager.default.removeItem(at: tmp)
         do { try FileManager.default.moveItem(at: loc, to: tmp) } catch {
-            DispatchQueue.main.async { if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i].status = .failed; self.items[i].errorMessage = error.localizedDescription } }; return
+            self.urlSession(session, task: downloadTask, didCompleteWithError: error)
+            return
         }
         let resp = downloadTask.response
         DispatchQueue.main.async {
@@ -1143,7 +1237,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             self.bgSpeed.removeValue(forKey: downloadTask.taskIdentifier)
             if current { self.bgTasks.removeValue(forKey: id) }
             self.mapLock.unlock()
-            guard current else { try? FileManager.default.removeItem(at: tmp); return }
+            guard current, self.items.contains(where: { $0.id == id && ![.cancelled, .completed].contains($0.status) }) else { try? FileManager.default.removeItem(at: tmp); return }
             try? FileManager.default.removeItem(at: self.resumeURL(id))
             guard let i = self.items.firstIndex(where: { $0.id == id }) else { try? FileManager.default.removeItem(at: tmp); return }
             if let response = resp as? HTTPURLResponse, !(200...299).contains(response.statusCode) {
@@ -1166,7 +1260,9 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError err: Error?) {
         guard let err = err else { return }
-        mapLock.lock(); let id = bgMap.removeValue(forKey: task.taskIdentifier); bgSpeed.removeValue(forKey: task.taskIdentifier); if let id = id { bgTasks.removeValue(forKey: id) }; mapLock.unlock()
+        mapLock.lock()
+        if let download = task as? URLSessionDownloadTask { _ = restoreMapping(download) }
+        let id = bgMap.removeValue(forKey: task.taskIdentifier); bgSpeed.removeValue(forKey: task.taskIdentifier); if let id = id { bgTasks.removeValue(forKey: id) }; mapLock.unlock()
         guard let id = id else { return }
         if let rd = (err as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data { try? rd.write(to: resumeURL(id)) }
         DispatchQueue.main.async {
@@ -1441,6 +1537,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         mapLock.lock()
         let bgTask = bgTasks.removeValue(forKey: id)
         if let bgTask {
+            bgTask.taskDescription = nil
             bgMap.removeValue(forKey: bgTask.taskIdentifier)
             bgSpeed.removeValue(forKey: bgTask.taskIdentifier)
         }
@@ -1544,6 +1641,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         privateResume[id] = nil
         AvDynamicDownloader.removeWorkspace(in: partDir, id: id)
         try? FileManager.default.removeItem(at: partURL(id))
+        try? FileManager.default.removeItem(at: partURL(id).appendingPathExtension("etag"))
         try? FileManager.default.removeItem(at: resumeURL(id))
         try? FileManager.default.removeItem(at: partDir.appendingPathComponent("HLS_\(id.uuidString)", isDirectory: true))
     }
@@ -1685,7 +1783,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                             s.items[i].statusNote = idx == 0 ? nil : "Bypass: \(prof.name)"
                         }
                     }
-                    try Task.checkCancellation(); try FileManager.default.moveItem(at: p, to: dst); return
+                    try Task.checkCancellation(); try FileManager.default.moveItem(at: p, to: dst); try? FileManager.default.removeItem(at: p.appendingPathExtension("etag")); return
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     lastErr = error
@@ -1807,7 +1905,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
     private func note(_ id: UUID, _ s: String) async { await MainActor.run { if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i].statusNote = s } } }
     private func load() {
-        guard let d = UserDefaults.standard.data(forKey: key), let v = try? JSONDecoder().decode([AvDownloadItem].self, from: d) else { return }
+        guard let d = AvRecords.read(key), let v = try? JSONDecoder().decode([AvDownloadItem].self, from: d) else { return }
         items = v.map { var c = $0; if [.downloading,.merging,.converting].contains(c.status) { c.status = .paused; c.speedBytesPerSec = 0; c.statusNote = "Paused — tap Resume" }; return c }
     }
     private func save() {
@@ -1820,7 +1918,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
             copy.refererURL = ""
             return copy
         }
-        if let d = try? JSONEncoder().encode(records) { UserDefaults.standard.set(d, forKey: key) }
+        if let d = try? JSONEncoder().encode(records) { AvRecords.write(d, key) }
     }
 }
 
@@ -1862,11 +1960,12 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         return createWebView()
     }
 
+    private var privateData: WKWebsiteDataStore?
     var page: AvSession.Page {
         let y = resumeOffset ?? resident?.scrollView.contentOffset.y ?? 0
         let entry = AvSession.Page(address: urlString, title: String(title.prefix(256)),
                                    offset: y.isFinite ? Double(max(0, y)) : 0)
-        guard !isPrivate, !isStartPage, safeMethod, entry.url != nil else {
+        guard !isStartPage, safeMethod, entry.url != nil else {
             return .init(address: "", title: "", offset: 0)
         }
         return entry
@@ -1890,7 +1989,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     }
 
     func suspendIfIdle(stillInactive: @escaping () -> Bool) {
-        guard !isPrivate, let view = resident, !view.isLoading, !isInWebFullscreen,
+        guard let view = resident, !view.canGoBack, !view.canGoForward, !view.isLoading, !isInWebFullscreen,
               let url = page.url, view.url == url else { return }
         let stamp = lastUsed
         view.requestMediaPlaybackState { [weak self, weak view] state in
@@ -1899,7 +1998,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             view.evaluateJavaScript(check, in: nil, in: .defaultClient) { result in
                 guard case .success(let value) = result, value as? Bool == true,
                       let self, self.resident === view, self.lastUsed == stamp,
-                      stillInactive(), !view.isLoading, view.url == url,
+                      stillInactive(), !view.canGoBack, !view.canGoForward, !view.isLoading, view.url == url,
                       !self.isInWebFullscreen, self.page.url == url else { return }
                 self.resumeOffset = view.scrollView.contentOffset.y
                 self.resumeURL = url
@@ -1970,7 +2069,11 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.preferences.isElementFullscreenEnabled = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         cfg.defaultWebpagePreferences.preferredContentMode = mobile ? .mobile : .desktop; cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        if isPrivate { cfg.websiteDataStore = .nonPersistent() }
+        if isPrivate {
+            let data = privateData ?? WKWebsiteDataStore.nonPersistent()
+            privateData = data
+            cfg.websiteDataStore = data
+        }
         let webView = WKWebView(frame: .zero, configuration: cfg)
         resident = webView
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
@@ -2058,16 +2161,19 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     }
     static func cleanHost(_ u: URL) -> String { guard let h = u.host else { return u.absoluteString }; return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h }
     private func buildReq(_ u: URL) -> URLRequest {
-        var fu = u
-        if !isMobile, var c = URLComponents(url: u, resolvingAgainstBaseURL: false), let h = c.host, h.lowercased().hasPrefix("m.") { c.host = "www." + h.dropFirst(2); if let nu = c.url { fu = nu } }
-        return URLRequest(url: fu)
+        URLRequest(url: u)
     }
     func loadInput(_ raw: String) {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
         let u: URL? = (t.lowercased().hasPrefix("http://") || t.lowercased().hasPrefix("https://")) ? URL(string: t)
             : (!t.contains(" ") && (t.contains(".") || t.lowercased().hasPrefix("localhost"))) ? URL(string: "https://\(t)")
             : AvSearchProvider.current.url(t)
-        guard let target = u else { return }
+        guard var target = u, target.host?.isEmpty == false else { onToast?("Invalid address"); return }
+        if target.scheme?.lowercased() == "http", var parts = URLComponents(url: target, resolvingAgainstBaseURL: false) {
+            parts.scheme = "https"
+            guard let secure = parts.url else { return }
+            target = secure
+        }
         configureSite(target.host?.lowercased() ?? ""); resumeURL = nil; resumeOffset = nil; safeMethod = true; snapshot = nil
         userHost = target.host?.lowercased(); isStartPage = false; isScrolledCompact = false; detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0
         urlString = target.absoluteString; displayHost = Self.cleanHost(target); title = displayHost; webView.load(buildReq(target)); sessionChanged?()
@@ -2106,30 +2212,53 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         guard !isStartPage, let manager = dl else { completion(nil); return }
         webView.evaluateJavaScript("if(window.__avSetOverlaysVisible)window.__avSetOverlaysVisible(false);", completionHandler: nil)
         let pageTitle = title.isEmpty ? "Webpage" : title
+        let privateCapture = isPrivate
+        let capturedView = webView
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            self.webView.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
-                guard let self = self else { return }
+            capturedView.createPDF(configuration: WKPDFConfiguration()) { result in
                 let finishImage: (UIImage?) -> Void = { img in
-                    self.webView.evaluateJavaScript("if(window.__avSetOverlaysVisible)window.__avSetOverlaysVisible(true);", completionHandler: nil)
-                    guard let image = img else { completion(nil); return }
-                    let useJPEG = image.size.height > 4500
-                    let ext = useJPEG ? "jpg" : "png"
-                    let data = useJPEG ? image.jpegData(compressionQuality: 0.9) : image.pngData()
-                    guard let bytes = data else { completion(nil); return }
-                    let name = "\(AvFile.sanitize(String(pageTitle.prefix(36))))_full_\(Int(Date().timeIntervalSince1970)).\(ext)"
-                    let fileURL = manager.dlDir.appendingPathComponent(manager.reservedName(name))
-                    guard (try? bytes.write(to: fileURL, options: .withoutOverwriting)) != nil else { completion(nil); return }
-                    manager.registerCompletedImage(url: fileURL, title: "\(pageTitle) (Screenshot)")
-                    AvPhotoSaver.save(fileURL: fileURL, fallback: image) { ok, msg in
-                        completion(AvScreenshotResult(image: image, fileURL: fileURL, pageTitle: pageTitle, savedToPhotos: ok, statusText: msg))
+                    DispatchQueue.main.async {
+                        capturedView.evaluateJavaScript("if(window.__avSetOverlaysVisible)window.__avSetOverlaysVisible(true);", completionHandler: nil)
+                        guard let image = img else { completion(nil); return }
+                        let jpeg = image.size.height > 4500
+                        let ext = jpeg ? "jpg" : "png"
+                        let name = "\(AvFile.sanitize(String(pageTitle.prefix(36))))_full_\(Int(Date().timeIntervalSince1970)).\(ext)"
+                        let fileURL = privateCapture
+                            ? AvRecords.previews.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+                            : manager.dlDir.appendingPathComponent(manager.reservedName(name))
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            do {
+                                guard let bytes = jpeg ? image.jpegData(compressionQuality: 0.9) : image.pngData() else {
+                                    DispatchQueue.main.async { completion(nil) }
+                                    return
+                                }
+                                try bytes.write(to: fileURL, options: [.withoutOverwriting, .completeFileProtection])
+                            } catch {
+                                DispatchQueue.main.async { completion(nil) }
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                if privateCapture {
+                                    completion(AvScreenshotResult(image: image, fileURL: fileURL, pageTitle: pageTitle,
+                                        savedToPhotos: false, statusText: "Private preview", temporary: true))
+                                } else {
+                                    manager.registerCompletedImage(url: fileURL, title: "\(pageTitle) (Screenshot)")
+                                    AvPhotoSaver.save(fileURL: fileURL, fallback: image) { ok, msg in
+                                        completion(AvScreenshotResult(image: image, fileURL: fileURL, pageTitle: pageTitle,
+                                            savedToPhotos: ok, statusText: msg))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                DispatchQueue.global(qos: .userInitiated).async {
                 if case .success(let pdfData) = result,
                    let provider = CGDataProvider(data: pdfData as CFData),
                    let doc = CGPDFDocument(provider), let page = doc.page(at: 1) {
                     let rect = page.getBoxRect(.mediaBox)
-                    if rect.width > 0 && rect.height > 0 {
-                        let scale = max(0.25, min(min(2.0, 1200.0 / rect.width), 10000.0 / rect.height))
+                    if rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 {
+                        let scale = min(2.0, 1200.0 / rect.width, 10000.0 / rect.height, sqrt(8_000_000 / rect.width / rect.height))
                         let size = CGSize(width: max(1, floor(rect.width * scale)), height: max(1, floor(rect.height * scale)))
                         let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1.0
                         let rendered = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
@@ -2140,7 +2269,10 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
                         finishImage(rendered); return
                     }
                 }
-                self.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in finishImage(img) }
+                DispatchQueue.main.async {
+                    capturedView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in finishImage(img) }
+                }
+                }
             }
         }
     }
@@ -2424,7 +2556,7 @@ final class AvBrowserStore: ObservableObject {
         bind()
         let center = NotificationCenter.default
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
-            .sink { [weak self] _ in self?.saveSession() }.store(in: &lifecycle)
+            .sink { [weak self] _ in self?.saveSession(); AvRecords.flush() }.store(in: &lifecycle)
         center.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in self?.trim(urgent: true) }.store(in: &lifecycle)
     }
@@ -2439,6 +2571,7 @@ final class AvBrowserStore: ObservableObject {
 
     private func saveSession() {
         guard restoreSession, let index = normalTabs.firstIndex(where: { $0.id == activeNormalID }) else { return }
+        guard !normalTabs.contains(where: { $0.isPrivate }) else { return }
         AvSession(pages: normalTabs.map { $0.page }, selected: index, mobile: isMobileMode).save()
     }
 
@@ -2448,12 +2581,12 @@ final class AvBrowserStore: ObservableObject {
         for tab in ordered.dropFirst(urgent ? 0 : 12) where tab !== current {
             tab.snapshot = nil
         }
-        guard suspendTabs, dl.activeCount == 0, pendingDL == nil else { return }
-        let inactive = ordered.filter { !$0.isPrivate && $0 !== current && !$0.isStartPage && $0.resident != nil }
+        guard suspendTabs else { return }
+        let inactive = ordered.filter { $0 !== current && !$0.isStartPage && $0.resident != nil && (urgent || !$0.isPrivate) }
         for tab in inactive.dropFirst(urgent ? 0 : 3) {
             tab.suspendIfIdle { [weak self, weak tab] in
                 guard let self, let tab else { return false }
-                return self.suspendTabs && self.activeTab !== tab && self.dl.activeCount == 0 && self.pendingDL == nil
+                return self.suspendTabs && self.activeTab !== tab && self.dl.canRelease(tab.resident)
             }
         }
     }
@@ -2552,20 +2685,21 @@ final class AvBrowserStore: ObservableObject {
     }
     func addFav(_ title: String, _ url: String) {
         let pal = ["#00A884","#E91E63","#FF6B00","#1E88E5","#F9A825","#8E24AA","#455A64","#D81B60"]
-        var u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !u.lowercased().hasPrefix("http://") && !u.lowercased().hasPrefix("https://") { u = "https://\(u)" }
+        guard let u = AvPolicy.favorite(url) else { return }
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         favorites.append(.init(title: t.isEmpty ? u : t, url: u, colorHex: pal[favorites.count % pal.count]))
     }
     func addRead(_ t: String, _ u: String) { guard !u.isEmpty else { return }; readingList = [AvReadingItem(title: t.isEmpty ? u : t, url: u, addedDate: Date())] + readingList.filter { $0.url != u } }
     func recordHistory(_ t: String, _ u: String) { guard !u.isEmpty, u != "about:blank", history.first?.url != u else { return }; history = [AvHistoryEntry(title: t, url: u, date: Date())] + Array(history.prefix(199)) }
     private func loadData() {
-        if let d = UserDefaults.standard.data(forKey: "av_fav_v2"), let v = try? JSONDecoder().decode([AvFavorite].self, from: d) { favorites = v }
+        if let d = AvRecords.read("av_fav_v2"), let v = try? JSONDecoder().decode([AvFavorite].self, from: d) { favorites = v }
         else { favorites = [.init(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"), .init(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"), .init(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"), .init(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"), .init(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"), .init(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"), .init(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"), .init(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")] }
-        if let d = UserDefaults.standard.data(forKey: "av_hist_v2"), let v = try? JSONDecoder().decode([AvHistoryEntry].self, from: d) { history = v }
-        if let d = UserDefaults.standard.data(forKey: "av_read_v2"), let v = try? JSONDecoder().decode([AvReadingItem].self, from: d) { readingList = v }
+        if let d = AvRecords.read("av_hist_v2"), let v = try? JSONDecoder().decode([AvHistoryEntry].self, from: d) { history = v }
+        if let d = AvRecords.read("av_read_v2"), let v = try? JSONDecoder().decode([AvReadingItem].self, from: d) { readingList = v }
     }
-    private func save<T: Encodable>(_ v: T, _ k: String) { if let d = try? JSONEncoder().encode(v) { UserDefaults.standard.set(d, forKey: k) } }
+    private func save<T: Encodable>(_ v: T, _ k: String) {
+        if let data = try? JSONEncoder().encode(v) { AvRecords.write(data, k) }
+    }
 }
 
 // MARK: - UIKit Bridges
@@ -2928,7 +3062,7 @@ private struct AvPrivacySettings: View {
     var body: some View {
         Form {
             Section {
-                ForEach(["History", "Cookies", "Cache"], id: \.self) { name in
+                ForEach(["History", "Cookies", "Cache", "All Website Data"], id: \.self) { name in
                     Button("Clear \(name)", role: .destructive) { clearing = name }
                 }.disabled(busy)
                 if busy { ProgressView() }
@@ -2947,8 +3081,13 @@ private struct AvPrivacySettings: View {
                     vm.recentlyClosed.removeAll()
                 } else {
                     busy = true
-                    let types: Set<String> = name == "Cookies" ? [WKWebsiteDataTypeCookies] : [WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache]
-                    WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { busy = false }
+                    let all = name == "All Website Data"
+                    if all { URLCache.shared.removeAllCachedResponses(); HTTPCookieStorage.shared.removeCookies(since: .distantPast) }
+                    let types: Set<String> = all ? WKWebsiteDataStore.allWebsiteDataTypes() : name == "Cookies" ? [WKWebsiteDataTypeCookies] : [WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache]
+                    WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+                        if all { vm.normalTabs.forEach { if !$0.isStartPage { $0.reloadIfResident() } } }
+                        busy = false
+                    }
                 }
             }
         }
@@ -2960,6 +3099,7 @@ private struct AvSettingsSheet: View {
     @ObservedObject var vm: AvBrowserStore
     @State private var search = ""
     @State private var customize = false
+    @AppStorage("av.remoteSuggestions") private var remoteSuggestions = false
     @AppStorage("av.search") private var provider = AvSearchProvider.google
     @AppStorage("cinema.resume") private var resume = true
     @AppStorage("cinema.next") private var next = false
@@ -3002,6 +3142,7 @@ private struct AvSettingsSheet: View {
             row("Browsing", "safari", .blue, "mobile desktop search engine") {
                 Form {
                     Toggle("Mobile Mode", isOn: $vm.isMobileMode)
+                    if provider == .google { Toggle("Google Search Suggestions", isOn: $remoteSuggestions) }
                     Picker("Search Engine", selection: $provider) {
                         ForEach(AvSearchProvider.allCases, id: \.self) { engine in Text(engine.rawValue).tag(engine) }
                     }
@@ -3100,7 +3241,7 @@ private struct AvScreenshotPreviewSheet: View {
                     Text(shot.statusText).font(.subheadline.bold())
                     Spacer()
                     if !shot.savedToPhotos {
-                        Button("Retry") { AvPhotoSaver.save(fileURL: shot.fileURL, fallback: shot.image) { ok, msg in shot.savedToPhotos = ok; shot.statusText = msg } }.buttonStyle(.borderedProminent).controlSize(.small)
+                        Button(shot.temporary ? "Save to Photos" : "Retry") { AvPhotoSaver.save(fileURL: shot.fileURL, fallback: shot.image) { ok, msg in shot.savedToPhotos = ok; shot.statusText = msg } }.buttonStyle(.borderedProminent).controlSize(.small)
                     }
                 }.padding(.horizontal)
                 ScrollView {
@@ -3115,6 +3256,7 @@ private struct AvScreenshotPreviewSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .sheet(item: $exportItem) { AvExportPicker(url: $0.url) }
             .sheet(item: $shareItem) { AvShareSheet(items: [$0.url]) }
+            .onDisappear { if shot.temporary && exportItem == nil && shareItem == nil { try? FileManager.default.removeItem(at: shot.fileURL) } }
         }
     }
 }
@@ -3399,16 +3541,20 @@ private struct AvAddFavSheet: View {
     @State var title: String
     @State var url: String
     var onSave: (String, String) -> Void
+    private var validAddress: String? { AvPolicy.favorite(url) }
     var body: some View {
         NavigationStack {
             Form {
                 TextField("Name (e.g. GitHub)", text: $title)
                 TextField("Website URL (e.g. github.com)", text: $url).keyboardType(.URL).autocapitalization(.none).autocorrectionDisabled()
+                if !url.isEmpty && validAddress == nil {
+                    Text("Enter a valid website address without a username or password.").font(.footnote).foregroundStyle(.secondary)
+                }
             }
             .navigationTitle("Add Favorite").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save") { onSave(title, url); dismiss() }.disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { if let validAddress { onSave(title, validAddress); dismiss() } }.disabled(validAddress == nil) }
             }
         }
     }
@@ -4352,10 +4498,14 @@ private struct AvStartPage: View {
                                         Circle().fill(.blue).frame(width: 8, height: 8).offset(x: -8, y: 6)
                                     }
                                 }
+                                .frame(minHeight: 44).contentShape(Rectangle())
                             }
+                            .accessibilityLabel(Text(sec.label))
+                            .accessibilityAddTraits(vm.startSection == sec ? .isSelected : [])
+                            .accessibilityValue(Text(sec == .downloads && dl.activeCount > 0 ? "\(dl.activeCount) active" : ""))
                         }
                     }
-                    .padding(4)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
                     .avCapsule()
                     Button(action: onSettings) {
                         Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "gearshape.fill")
@@ -4828,18 +4978,20 @@ final class AvSuggestionEngine: ObservableObject {
         let histCount = built.historyCount
         let ql = query.lowercased()
 
+        let remote = !isPrivate && AvSearchProvider.current == .google && AvPolicy.suggests(query)
+            && UserDefaults.standard.bool(forKey: "av.remoteSuggestions")
         // Update local rows immediately and keep them untouched when web results arrive
         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
             isZeroState = false
             activeQuery = query
             localItems = bottomUpLocal
             // Keep existing web rows trimmed cleanly until the fresh response arrives
-            webItems = isPrivate ? [] : webItems.filter { $0.title.lowercased().hasPrefix(ql) }.prefix(2).map { $0 }
-            isLoadingWeb = !isPrivate
+            webItems = !remote ? [] : webItems.filter { $0.title.lowercased().hasPrefix(ql) }.prefix(2).map { $0 }
+            isLoadingWeb = remote
         }
 
         // Private tabs remain strictly local-only (no live keystrokes sent to Google)
-        guard !isPrivate, AvSearchProvider.current == .google else { return }
+        guard remote else { return }
 
         fetchTask = Task {
             try? await Task.sleep(nanoseconds: 180_000_000)
@@ -5092,7 +5244,9 @@ final class AvSuggestionEngine: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.0
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let arr = try JSONSerialization.jsonObject(with: data) as? [Any],
                   arr.count >= 2,
@@ -5470,7 +5624,7 @@ struct ContentView: View {
     @State private var shotResult: AvScreenshotResult?
 
     init() {
-        let manager = AvDownloadManager()
+        let manager = AvDownloadManager.shared
         _dl = StateObject(wrappedValue: manager)
         _vm = StateObject(wrappedValue: AvBrowserStore(dl: manager))
     }
@@ -5606,6 +5760,9 @@ struct ContentView: View {
         .onPreferenceChange(AvTabFramesKey.self) { frames in tabFrames = frames }
         .onAppear { captureMetrics(from: geo) }
         .onChange(of: geo.size) { _ in if !kb.isVisible { captureMetrics(from: geo) } }
+        .onChange(of: kb.isVisible) { visible in if !visible { captureMetrics(from: geo) } }
+        .onChange(of: geo.safeAreaInsets) { _ in if !kb.isVisible { captureMetrics(from: geo) } }
+        .onChange(of: showTabs) { open in if open && !kb.isVisible { captureMetrics(from: geo) } }
 
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
@@ -5903,10 +6060,8 @@ struct ContentView: View {
         if geo.size.width > 50 && geo.size.height > 100 {
             safeSize = geo.size
         }
-        if geo.safeAreaInsets.top > 0 || geo.safeAreaInsets.bottom > 0 {
-            topInset = geo.safeAreaInsets.top
-            botInset = geo.safeAreaInsets.bottom
-        }
+        topInset = geo.safeAreaInsets.top
+        botInset = geo.safeAreaInsets.bottom
     }
 
     private func switchAdjacentTab(step: Int) {
