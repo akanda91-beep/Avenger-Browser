@@ -317,6 +317,9 @@ private struct AvGlassMod: ViewModifier {
     }
 }
 private extension View {
+    func avDockTarget() -> some View {
+        frame(maxWidth: .infinity).frame(height: 44).contentShape(Rectangle())
+    }
     func avCapsule(_ dark: Bool = false) -> some View { modifier(AvGlassMod(circle: false, dark: dark)) }
     func avCircle(_ dark: Bool = false) -> some View { modifier(AvGlassMod(circle: true, dark: dark)) }
 }
@@ -4558,13 +4561,16 @@ private struct AvHomeTitle: View {
     let priv: Bool
     var body: some View {
         Label(priv ? "Private" : "Avenger", systemImage: priv ? "eyeglasses" : "mountain.2.fill")
-            .font(.system(size: 30, weight: .bold, design: .rounded))
-            .foregroundColor(.white).shadow(radius: 6)
-            .frame(maxWidth: .infinity).padding(.vertical, 10)
+            .font(.system(.title2, design: .rounded).weight(.bold))
+            .foregroundColor(.white).shadow(color: .black.opacity(0.28), radius: 3, y: 1)
+            .lineLimit(1).minimumScaleFactor(0.7)
     }
 }
 
 private struct AvStartPage: View {
+    var palette = AvPalette()
+    @Environment(\.accessibilityReduceTransparency) private var opaqueHome
+    private var highlight: Color { vm.isPrivate ? Color(red: 0.84, green: 0.73, blue: 1) : AvDesign.accent(palette.rgb, dark: true) }
     @AppStorage("home.columns") private var columns = 4
     @AppStorage("home.clock") private var clock = false
     @AppStorage("home.recent") private var recent = true
@@ -4594,10 +4600,16 @@ private struct AvStartPage: View {
                                 ZStack(alignment: .topTrailing) {
                                     Image(systemName: sec.iconName)
                                         .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(vm.startSection == sec ? highlight : .white)
                                         .frame(maxWidth: .infinity)
-                                        .frame(height: 38)
-                                        .background(Capsule().fill(vm.startSection == sec ? Color.black.opacity(0.28) : Color.clear))
+                                        .frame(height: 36)
+                                        .background {
+                                            if vm.startSection == sec {
+                                                Capsule().fill(Color.black.opacity(0.43))
+                                                    .overlay(Capsule().strokeBorder(highlight.opacity(0.55), lineWidth: 1))
+                                                    .allowsHitTesting(false)
+                                            }
+                                        }
                                     if sec == .downloads && dl.activeCount > 0 {
                                         Circle().fill(.blue).frame(width: 8, height: 8).offset(x: -8, y: 6)
                                     }
@@ -4610,7 +4622,12 @@ private struct AvStartPage: View {
                         }
                     }
                     .padding(.horizontal, 4).padding(.vertical, 1)
-                    .avCapsule()
+                    .background {
+                        Capsule().fill(.ultraThinMaterial)
+                            .overlay(Capsule().fill(Color.black.opacity(opaqueHome ? 0.85 : 0.28)))
+                            .overlay(Capsule().strokeBorder(AvDesign.edge, lineWidth: 0.8))
+                            .allowsHitTesting(false)
+                    }
                     Button(action: onSettings) {
                         Image(systemName: vm.adBlocker ? "shield.lefthalf.filled" : "gearshape.fill")
                             .font(.system(size: 17, weight: .semibold))
@@ -4650,29 +4667,42 @@ private struct AvStartPage: View {
 
     private var favView: some View {
         VStack(alignment: .leading, spacing: 20) {
-            AvHomeTitle(priv: vm.isPrivate)
-            if clock {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(context.date, style: .time).font(.largeTitle.bold()).monospacedDigit()
-                        .foregroundColor(.white).frame(maxWidth: .infinity)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    AvHomeTitle(priv: vm.isPrivate)
+                    if clock {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(context.date, style: .time).font(.subheadline.weight(.medium))
+                                .monospacedDigit().foregroundColor(.white.opacity(0.92))
+                        }
+                    }
                 }
-            }
-            HStack {
-                Text(vm.isPrivate ? "Private Favorites" : "Favorites").font(.title2.bold()).foregroundColor(.white)
-                Spacer()
-                Button(action: onAddFav) { Image(systemName: "plus.circle.fill").font(.system(size: 18)).foregroundColor(.white.opacity(0.85)) }.padding(.trailing, 8)
+                Spacer(minLength: 0)
+                Button { customizing = true } label: {
+                    Image(systemName: "slider.horizontal.3").font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44).avCircle(true).contentShape(Rectangle())
+                }.accessibilityLabel("Customize")
+            }.padding(.vertical, 4)
+            VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Text(vm.isPrivate ? "Private Favorites" : "Favorites").font(AvDesign.title).foregroundColor(.white)
+                Spacer(minLength: 0)
+                Button(action: onAddFav) {
+                    Image(systemName: "plus.circle.fill").font(.title3).foregroundColor(highlight)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Add favorite")
                 if vm.favorites.count > columns * 2 {
                 Button { withAnimation { vm.showAllFavs.toggle() } } label: {
                     HStack(spacing: 4) { Text(vm.showAllFavs ? "Show Less" : "Show More").font(.subheadline.bold()); Image(systemName: vm.showAllFavs ? "chevron.down" : "chevron.right").font(.caption.bold()) }.foregroundColor(.white.opacity(0.92))
                 }
                 }
             }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 18) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 12) {
                 ForEach(vm.showAllFavs ? vm.favorites : Array(vm.favorites.prefix(columns * 2))) { item in
                     Button { onOpen(item.url) } label: {
                         VStack(spacing: 7) {
-                            AvFavTile(item: item, size: columns == 5 ? 48 : (columns == 4 ? 60 : 68))
-                            Text(item.title).font(.caption.weight(.semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(minHeight: 32, alignment: .top)
+                            AvFavTile(item: item, size: columns == 5 ? 42 : (columns == 4 ? 54 : 62))
+                            Text(item.title).font(.caption.weight(.medium)).foregroundColor(.white).lineLimit(2).minimumScaleFactor(0.82).multilineTextAlignment(.center).frame(minHeight: 32, alignment: .top)
                         }
                     }
                     .contextMenu {
@@ -4680,6 +4710,13 @@ private struct AvStartPage: View {
                         Button(role: .destructive) { vm.favorites.removeAll { $0.id == item.id } } label: { Label("Remove", systemImage: "trash") }
                     }
                 }
+            }
+            }
+            .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 10)
+            .background {
+                AvDesign.card.fill(Color.black.opacity(opaqueHome ? 0.86 : 0.24))
+                    .overlay(AvDesign.card.strokeBorder(Color.white.opacity(0.17), lineWidth: 0.8))
+                    .allowsHitTesting(false)
             }
             if recent && !vm.isPrivate { recentCards }
             if downloads && !vm.isPrivate {
@@ -4692,10 +4729,7 @@ private struct AvStartPage: View {
                     }.padding().background(Color.black.opacity(0.32), in: AvDesign.card)
                 }
             }
-            Button { customizing = true } label: {
-                Label("Customize", systemImage: "slider.horizontal.3").font(.subheadline.bold())
-                    .padding(.horizontal, 18).frame(height: 44).avCapsule(true)
-            }.frame(maxWidth: .infinity)
+
         }.foregroundColor(.white)
     }
 
@@ -5927,7 +5961,7 @@ private struct AvLoadedBrowser: View {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 2) {
             HStack(spacing: 8) {
                 addressPill
                 if focused {
@@ -5938,7 +5972,13 @@ private struct AvLoadedBrowser: View {
             }
             if !focused { navigationRow }
         }
+        .padding(focused ? 0 : 5)
         .frame(maxWidth: 680)
+        .background {
+            if !focused {
+                AvDockBackdrop(theme: theme).allowsHitTesting(false)
+            }
+        }
     }
 
     private var addressPill: some View {
@@ -6000,15 +6040,19 @@ private struct AvLoadedBrowser: View {
                     }
                 }
             }
-            .foregroundColor(ink).buttonStyle(AvPressStyle())
-            .padding(.horizontal, focused || vm.activeTab.isStartPage ? 16 : 4).frame(minHeight: 48)
+            .foregroundColor(ink).buttonStyle(.plain)
+            .padding(.horizontal, focused || vm.activeTab.isStartPage ? 16 : 4).frame(height: 44)
+            .background {
+                Capsule().fill(focused ? Color(white: 0.09) : ink.opacity(0.09))
+                    .allowsHitTesting(false)
+            }
             .overlay(alignment: .bottom) {
                 if vm.activeTab.isLoading && !vm.activeTab.isStartPage {
                     ProgressView(value: vm.activeTab.estimatedProgress).progressViewStyle(.linear)
-                        .tint(palette.onBar).animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: vm.activeTab.estimatedProgress)
+                        .tint(palette.onBar).padding(.horizontal, 18).allowsHitTesting(false)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: vm.activeTab.estimatedProgress)
                 }
             }
-            .modifier(AvBarStyle(theme: theme, editing: focused))
             .offset(x: barDragX)
             .contentShape(Capsule())
             .simultaneousGesture(
@@ -6039,28 +6083,41 @@ private struct AvLoadedBrowser: View {
     private var navigationRow: some View {
         HStack(spacing: 0) {
             Button { vm.activeTab.goBackOrHome() } label: {
-                Image(systemName: "chevron.left").frame(maxWidth: .infinity, minHeight: 44)
-            }.disabled(vm.activeTab.isStartPage).accessibilityLabel("Back")
+                Image(systemName: "chevron.left")
+                    .opacity(vm.activeTab.isStartPage ? 0.32 : 1)
+                    .avDockTarget()
+            }
+            .disabled(vm.activeTab.isStartPage).accessibilityLabel("Back")
+
             Button { vm.activeTab.webView.goForward() } label: {
-                Image(systemName: "chevron.right").frame(maxWidth: .infinity, minHeight: 44)
-            }.disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward")
+                Image(systemName: "chevron.right")
+                    .opacity(vm.activeTab.canGoForward ? 1 : 0.32)
+                    .avDockTarget()
+            }
+            .disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward")
+
             Button {
                 if vm.activeTab.isStartPage { _ = vm.newTab(); vm.startSection = .favorites }
                 else { showShare = true }
             } label: {
                 Image(systemName: vm.activeTab.isStartPage ? "plus" : "square.and.arrow.up")
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(palette.onBar)
+                    .frame(width: 38, height: 36)
+                    .background { Circle().fill(palette.onBar.opacity(0.18)).allowsHitTesting(false) }
+                    .avDockTarget()
             }.accessibilityLabel(vm.activeTab.isStartPage ? "New tab" : "Share")
+
             Button { openTabSwitcher() } label: {
                 Text(String(vm.currentTabs.count)).font(.caption.bold()).minimumScaleFactor(0.6)
-                    .frame(width: 22, height: 22).overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.7))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(width: 23, height: 22)
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.7).allowsHitTesting(false) }
+                    .avDockTarget()
             }.accessibilityLabel("Tabs, \(vm.currentTabs.count)")
             pageMenu.frame(maxWidth: .infinity, minHeight: 44)
         }
-        .font(AvDesign.symbol).foregroundColor(ink).tint(ink)
-        .buttonStyle(AvPressStyle())
-        .modifier(AvBarStyle(theme: theme))
+        .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
+        .frame(height: 44)
     }
 
     private var pageMenu: some View {
@@ -6103,7 +6160,7 @@ private struct AvLoadedBrowser: View {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44).accessibilityLabel("More options")
                 if dl.activeCount > 0 { Circle().fill(.blue).frame(width: 7, height: 7).offset(x: 1, y: 2) }
                 else if vm.adBlocker { Circle().fill(.green).frame(width: 6, height: 6).offset(x: 1, y: 2) }
-            }
+            }.avDockTarget()
         }
     }
 

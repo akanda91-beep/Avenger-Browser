@@ -107,25 +107,39 @@ struct AvPressStyle: ButtonStyle {
     }
 }
 
-struct AvBarStyle: ViewModifier {
+// Always isolate decorative surfaces from buttons and gestures.
+struct AvDockBackdrop: View {
     let theme: AvTheme
-    var editing = false
+    var radius: CGFloat = 26
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.colorSchemeContrast) private var contrast
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), theme == .glass, !opaque, !editing, contrast == .standard {
-            content.clipShape(Capsule()).glassEffect(.regular, in: Capsule())
-        } else {
-            content.background {
-                if editing { Color(white: 0.09) }
-                else if theme == .glass && (opaque || contrast == .increased) { Color(uiColor: .secondarySystemBackground) }
-                else { theme.surface }
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        ZStack {
+            if theme == .glass {
+                if opaque || contrast == .increased {
+                    shape.fill(Color(uiColor: .secondarySystemBackground))
+                } else {
+                    shape.fill(.regularMaterial)
+                    shape.fill(LinearGradient(colors: [.white.opacity(0.11), .clear],
+                                              startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+            } else {
+                theme.surface.clipShape(shape)
             }
-            .clipShape(Capsule())
-            .overlay(Capsule().strokeBorder(AvDesign.edge, lineWidth: 0.8).allowsHitTesting(false))
-            .shadow(color: .black.opacity(0.16), radius: 7, y: 3)
+            shape.strokeBorder(AvDesign.edge, lineWidth: 0.9)
         }
+        .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct AvBarStyle: ViewModifier {
+    let theme: AvTheme
+    func body(content: Content) -> some View {
+        content.background { AvDockBackdrop(theme: theme) }
     }
 }
 
