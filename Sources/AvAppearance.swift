@@ -173,6 +173,8 @@ private final class AvPhotoWallpaper: ObservableObject {
 }
 
 struct AvHomeBackdrop: View {
+    @AppStorage("home.blur") private var blurAmount = 0.0
+    @AppStorage("home.dim") private var dimAmount = 0.0
     @AppStorage("home.wall") private var wall = "Ridges"
     @ObservedObject private var photo = AvPhotoWallpaper.shared
     let choice: String?
@@ -191,6 +193,8 @@ struct AvHomeBackdrop: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height).clipped()
+            .blur(radius: CGFloat(blurAmount), opaque: true)
+            .overlay(Color.black.opacity(dimAmount).allowsHitTesting(false))
             .overlay(LinearGradient(colors: [.black.opacity(0.32), .black.opacity(0.48), .black.opacity(0.2)], startPoint: .top, endPoint: .bottom))
         }
     }
@@ -198,6 +202,8 @@ struct AvHomeBackdrop: View {
 
 struct AvCustomize: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("home.blur") private var blurAmount = 0.0
+    @AppStorage("home.dim") private var dimAmount = 0.0
     @AppStorage("home.wall") private var wall = "Ridges"
     @AppStorage("home.columns") private var columns = 4
     @AppStorage("home.clock") private var clock = false
@@ -239,7 +245,14 @@ struct AvCustomize: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Wallpaper") { gallery }
+                Section("Wallpaper") {
+                    gallery
+                    Label("Blur", systemImage: "drop")
+                    Slider(value: $blurAmount, in: 0...16).accessibilityLabel("Blur")
+                    Label("Dimming", systemImage: "moon.fill")
+                    Slider(value: $dimAmount, in: 0...0.7).accessibilityLabel("Dimming")
+                    Button("Reset Wallpaper Effects") { dimAmount = 0; blurAmount = 0 }
+                }
                 Section("Appearance") {
                     sample
                     Picker("Theme", selection: $theme) {

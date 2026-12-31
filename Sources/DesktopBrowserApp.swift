@@ -25,7 +25,11 @@ final class AvBackgroundEvents: NSObject, UIApplicationDelegate {
 @main
 struct DesktopBrowserApp: App {
     @UIApplicationDelegateAdaptor(AvBackgroundEvents.self) private var delegate
+    @Environment(\.scenePhase) private var phase
+    @StateObject private var lock = AvLock.shared
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            if lock.cold { AvUnlock(lock: lock) } else { ContentView() }
+        }.onChange(of: phase) { lock.change($0) }
     }
 }

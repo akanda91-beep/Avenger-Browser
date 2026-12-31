@@ -227,6 +227,7 @@ struct AvCinema: View {
     @State private var cues: [AvCue] = []
     @State private var external = false
     @State private var delay = 0.0
+    @State private var sleepMinutes = 0
     @State private var rate: Float = 1
     @State private var boost = false
     @State private var fit = "Fit"
@@ -322,6 +323,12 @@ struct AvCinema: View {
         }
         .preferredColorScheme(.dark).interactiveDismissDisabled(locked)
         .onAppear { model.load(url: url) }
+        .task(id: sleepMinutes) {
+            guard sleepMinutes > 0 else { return }
+            do { try await Task.sleep(nanoseconds: UInt64(sleepMinutes) * 60_000_000_000) } catch { return }
+            if model.player.isPlaying { model.player.pause() }
+            sleepMinutes = 0
+        }
         .onDisappear {
             hide?.cancel()
             savePosition()
@@ -435,6 +442,10 @@ struct AvCinema: View {
     private var options: some View {
         NavigationStack {
             Form {
+                Picker("Sleep Timer", selection: $sleepMinutes) {
+                    Text("Off").tag(0)
+                    ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) minutes").tag($0) }
+                }
                 Picker("Speed", selection: $rate) {
                     ForEach([Float(0.25), 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { speed in
                         Text(String(format: "%g×", Double(speed))).tag(speed)
