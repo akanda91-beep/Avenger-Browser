@@ -1004,7 +1004,9 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     var activeCount: Int { items.filter { [.downloading,.merging,.converting,.waitingForNetwork].contains($0.status) }.count }
 
     override init() {
-        super.init(); AvRecords.removeStalePreviews(); _ = partDir; load(); rescan()
+        AvStartup.mark("Preparing download storage")
+        super.init(); AvRecords.removeStalePreviews(); _ = partDir; AvStartup.mark("Reading downloads"); load(); AvStartup.mark("Scheduling rescan"); rescan()
+        AvStartup.mark("Reconnecting downloads")
         reconnect()
         monitor.pathUpdateHandler = { [weak self] p in
             let on = (p.status == .satisfied)
@@ -2074,7 +2076,9 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             privateData = data
             cfg.websiteDataStore = data
         }
+        AvStartup.mark("Creating WKWebView")
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        AvStartup.mark("Web view created")
         resident = webView
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
         configureScripts()
@@ -2533,16 +2537,21 @@ final class AvBrowserStore: ObservableObject {
 
     init(dl: AvDownloadManager) {
         self.dl = dl
+        AvStartup.mark("Setting up audio")
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
         let d = UserDefaults.standard.bool(forKey: "av_dark_v2")
         let ad = UserDefaults.standard.object(forKey: "av_ad_v1") as? Bool ?? true
         let pdf = UserDefaults.standard.bool(forKey: "av_pdf_v1")
         adaptiveDark = d; adBlocker = ad; downloadPDFs = pdf
+        AvStartup.mark("Preparing ad blocker")
         AvAdBlockerEngine.shared.prepare { _ in }
+        AvStartup.mark("Creating tabs")
         let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         normalTabs = [n0]; privateTabs = [p0]; activeNormalID = n0.id; activePrivateID = p0.id
+        AvStartup.mark("Loading browser records")
         loadData()
+        AvStartup.mark("Checking saved session")
         if restoreSession, let archive = AvSession.read() {
             isMobileMode = archive.mobile
             normalTabs = archive.pages.map { entry in
@@ -2552,8 +2561,11 @@ final class AvBrowserStore: ObservableObject {
             }
             activeNormalID = normalTabs[archive.selected].id
         }
+        AvStartup.mark("Connecting tabs")
         allTabs.forEach { wire($0) }
+        AvStartup.mark("Activating tab")
         bind()
+        AvStartup.mark("Tab activated")
         let center = NotificationCenter.default
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in self?.saveSession(); AvRecords.flush() }.store(in: &lifecycle)
@@ -5624,7 +5636,9 @@ struct ContentView: View {
     @State private var shotResult: AvScreenshotResult?
 
     init() {
+        AvStartup.mark("Opening download manager")
         let manager = AvDownloadManager.shared
+        AvStartup.mark("Download manager ready")
         _dl = StateObject(wrappedValue: manager)
         _vm = StateObject(wrappedValue: AvBrowserStore(dl: manager))
     }
