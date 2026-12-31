@@ -1004,9 +1004,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     var activeCount: Int { items.filter { [.downloading,.merging,.converting,.waitingForNetwork].contains($0.status) }.count }
 
     override init() {
-        AvStartup.mark("Preparing download storage")
-        super.init(); AvRecords.removeStalePreviews(); _ = partDir; AvStartup.mark("Reading downloads"); load(); AvStartup.mark("Scheduling rescan"); rescan()
-        AvStartup.mark("Reconnecting downloads")
+        super.init(); AvRecords.removeStalePreviews(); _ = partDir; load(); rescan()
         reconnect()
         monitor.pathUpdateHandler = { [weak self] p in
             let on = (p.status == .satisfied)
@@ -2076,9 +2074,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             privateData = data
             cfg.websiteDataStore = data
         }
-        AvStartup.mark("Creating WKWebView")
         let webView = WKWebView(frame: .zero, configuration: cfg)
-        AvStartup.mark("Web view created")
         resident = webView
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
         configureScripts()
@@ -2537,21 +2533,16 @@ final class AvBrowserStore: ObservableObject {
 
     init(dl: AvDownloadManager) {
         self.dl = dl
-        AvStartup.mark("Setting up audio")
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
         let d = UserDefaults.standard.bool(forKey: "av_dark_v2")
         let ad = UserDefaults.standard.object(forKey: "av_ad_v1") as? Bool ?? true
         let pdf = UserDefaults.standard.bool(forKey: "av_pdf_v1")
         adaptiveDark = d; adBlocker = ad; downloadPDFs = pdf
-        AvStartup.mark("Preparing ad blocker")
         AvAdBlockerEngine.shared.prepare { _ in }
-        AvStartup.mark("Creating tabs")
         let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         normalTabs = [n0]; privateTabs = [p0]; activeNormalID = n0.id; activePrivateID = p0.id
-        AvStartup.mark("Loading browser records")
         loadData()
-        AvStartup.mark("Checking saved session")
         if restoreSession, let archive = AvSession.read() {
             isMobileMode = archive.mobile
             normalTabs = archive.pages.map { entry in
@@ -2561,11 +2552,8 @@ final class AvBrowserStore: ObservableObject {
             }
             activeNormalID = normalTabs[archive.selected].id
         }
-        AvStartup.mark("Connecting tabs")
         allTabs.forEach { wire($0) }
-        AvStartup.mark("Activating tab")
         bind()
-        AvStartup.mark("Tab activated")
         let center = NotificationCenter.default
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in self?.saveSession(); AvRecords.flush() }.store(in: &lifecycle)
@@ -2703,13 +2691,29 @@ final class AvBrowserStore: ObservableObject {
     }
     func addRead(_ t: String, _ u: String) { guard !u.isEmpty else { return }; readingList = [AvReadingItem(title: t.isEmpty ? u : t, url: u, addedDate: Date())] + readingList.filter { $0.url != u } }
     func recordHistory(_ t: String, _ u: String) { guard !u.isEmpty, u != "about:blank", history.first?.url != u else { return }; history = [AvHistoryEntry(title: t, url: u, date: Date())] + Array(history.prefix(199)) }
+    private var restoringLists = false
+    private var invalidLists = Set<String>()
+
+    private func storedList<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
+        guard let data = AvRecords.read(name) else { return nil }
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch {
+            invalidLists.insert(name)
+            NSLog("Avenger could not decode a browser list")
+            return nil
+        }
+    }
+
     private func loadData() {
-        if let d = AvRecords.read("av_fav_v2"), let v = try? JSONDecoder().decode([AvFavorite].self, from: d) { favorites = v }
+        restoringLists = true
+        defer { restoringLists = false }
+        if let v = storedList([AvFavorite].self, "av_fav_v2") { favorites = v }
         else { favorites = [.init(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"), .init(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"), .init(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"), .init(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"), .init(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"), .init(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"), .init(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"), .init(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")] }
-        if let d = AvRecords.read("av_hist_v2"), let v = try? JSONDecoder().decode([AvHistoryEntry].self, from: d) { history = v }
-        if let d = AvRecords.read("av_read_v2"), let v = try? JSONDecoder().decode([AvReadingItem].self, from: d) { readingList = v }
+        if let v = storedList([AvHistoryEntry].self, "av_hist_v2") { history = v }
+        if let v = storedList([AvReadingItem].self, "av_read_v2") { readingList = v }
     }
     private func save<T: Encodable>(_ v: T, _ k: String) {
+        guard !restoringLists, !invalidLists.contains(k) else { return }
         if let data = try? JSONEncoder().encode(v) { AvRecords.write(data, k) }
     }
 }
@@ -5636,9 +5640,7 @@ struct ContentView: View {
     @State private var shotResult: AvScreenshotResult?
 
     init() {
-        AvStartup.mark("Opening download manager")
         let manager = AvDownloadManager.shared
-        AvStartup.mark("Download manager ready")
         _dl = StateObject(wrappedValue: manager)
         _vm = StateObject(wrappedValue: AvBrowserStore(dl: manager))
     }

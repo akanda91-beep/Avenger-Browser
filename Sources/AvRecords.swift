@@ -68,8 +68,30 @@ enum AvRecords {
         return value
     }
 
+    // The three browser lists use the original preferences workflow.
+    // Keep ciphertext separate from older JSON preferences.
+    private static let lists: Set<String> = ["av_fav_v2", "av_hist_v2", "av_read_v2"]
+    private static func preference(_ name: String) -> String { "av.sealed." + name }
+
     static func read(_ name: String) -> Data? {
         queue.sync {
+            if lists.contains(name) {
+                let defaults = UserDefaults.standard
+                let slot = preference(name)
+                if defaults.object(forKey: slot) != nil {
+                    do {
+                        guard let bytes = defaults.data(forKey: slot) else { throw CocoaError(.fileReadCorruptFile) }
+                        let box = try AES.GCM.SealedBox(combined: bytes)
+                        let data = try AES.GCM.open(box, using: currentKey(), authenticating: Data(name.utf8))
+                        unreadable.remove(name)
+                        return data
+                    } catch {
+                        unreadable.insert(name)
+                        NSLog("Avenger could not open saved preferences")
+                        return nil
+                    }
+                }
+            }
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 let old = UserDefaults.standard.data(forKey: name)
@@ -77,8 +99,12 @@ enum AvRecords {
                 return old
             }
             do {
-                let box = try AES.GCM.SealedBox(combined: Data(contentsOf: url))
+                let bytes = try Data(contentsOf: url)
+                let box = try AES.GCM.SealedBox(combined: bytes)
                 let data = try AES.GCM.open(box, using: currentKey(), authenticating: Data(name.utf8))
+                if lists.contains(name) {
+                    UserDefaults.standard.set(bytes, forKey: preference(name))
+                }
                 unreadable.remove(name)
                 return data
             } catch {
@@ -95,14 +121,24 @@ enum AvRecords {
         do {
             let box = try AES.GCM.seal(data, using: currentKey(), authenticating: Data(name.utf8))
             guard let bytes = box.combined else { return }
-            try bytes.write(to: directory.appendingPathComponent(name),
-                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            let url = directory.appendingPathComponent(name)
+            // Keep an existing file current for rollback, including history clears.
+            if !lists.contains(name) || FileManager.default.fileExists(atPath: url.path) {
+                try bytes.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            if lists.contains(name) {
+                UserDefaults.standard.set(bytes, forKey: preference(name))
+            }
             UserDefaults.standard.removeObject(forKey: name)
         } catch { NSLog("Avenger could not save browser records") }
     }
 
     static func write(_ data: Data, _ name: String) {
-        queue.async { persist(data, name) }
+        if lists.contains(name) {
+            queue.sync { persist(data, name) }
+        } else {
+            queue.async { persist(data, name) }
+        }
     }
 
     static func flush() { queue.sync {} }
@@ -110,6 +146,7 @@ enum AvRecords {
     static func clear(_ name: String) {
         queue.sync {
             unreadable.remove(name)
+            if lists.contains(name) { UserDefaults.standard.removeObject(forKey: preference(name)) }
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
             UserDefaults.standard.removeObject(forKey: name)
         }
