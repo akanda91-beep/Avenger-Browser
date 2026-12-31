@@ -838,10 +838,15 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     }
 
     private func classify(_ index: Int) {
-        var item = items[index]
+        let item = items[index]
         let url = fileURL(for: item)
         guard item.status == .completed, url.lastPathComponent == item.localFileName,
               let ext = AvSignature.extensionForFile(url) else { return }
+        applySignature(ext, at: index, url: url)
+    }
+
+    private func applySignature(_ ext: String, at index: Int, url: URL) {
+        var item = items[index]
         let original = url.pathExtension.lowercased()
         let office = ["docx","xlsx","pptx","pages","numbers","key","epub","ipa","apk","jar","odt","ods","pptm","docm","xlsm","usdz"]
         if ext == "zip" && office.contains(original) { return }
@@ -855,15 +860,30 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         if item != items[index] { items[index] = item }
     }
 
+    private var scanningFiles = false
+
     func rescan() {
+        guard !scanningFiles else { return }
         let existing = items.filter { $0.status == .completed }
+        guard !existing.isEmpty else { return }
+        scanningFiles = true
         Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.scanningFiles = false }
+            var changed = false
             for item in existing {
-                guard let self else { return }
-                if let i = self.items.firstIndex(where: { $0.id == item.id }) { self.classify(i) }
-                await Task.yield()
+                let url = self.fileURL(for: item)
+                guard url.lastPathComponent == item.localFileName else { continue }
+                let signature = await Task.detached(priority: .utility) {
+                    AvSignature.extensionForFile(url)
+                }.value
+                guard let signature,
+                      let index = self.items.firstIndex(where: { $0.id == item.id }),
+                      self.items[index] == item else { continue }
+                self.applySignature(signature, at: index, url: url)
+                if self.items[index] != item { changed = true }
             }
-            self?.save()
+            if changed { self.save() }
         }
     }
 
@@ -957,6 +977,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private let monitor = NWPathMonitor()
     private let mQueue = DispatchQueue(label: "av.net")
     private var primaryUA = AvScripts.desktopUA
+    weak var focusedTab: AvTab?
     weak var activeWebView: WKWebView?
     // Retain only the originating private store while its transfer is resumable.
     private var privateStores: [UUID: WKWebsiteDataStore] = [:]
@@ -1942,6 +1963,12 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     @Published var isLoading = false
     @Published var estimatedProgress = 0.0
     @Published var snapshot: UIImage?
+    private var previewGeneration = 0
+
+    func discardPreview() {
+        previewGeneration &+= 1
+        if snapshot != nil { snapshot = nil }
+    }
     @Published var isScrolledCompact = false
     @Published var detectedVideos: [AvDetectedVideo] = []
     @Published var activeVideoHeight = 0
@@ -1992,12 +2019,13 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         guard let view = resident, !view.canGoBack, !view.canGoForward, !view.isLoading, !isInWebFullscreen,
               let url = page.url, view.url == url else { return }
         let stamp = lastUsed
+        let document = pageID
         view.requestMediaPlaybackState { [weak self, weak view] state in
             guard state == .none, let view else { return }
             let check = "window.avEdited === false && !document.querySelector('iframe,frame,textarea,[contenteditable],input:not([type=hidden]),audio,video')"
             view.evaluateJavaScript(check, in: nil, in: .defaultClient) { result in
                 guard case .success(let value) = result, value as? Bool == true,
-                      let self, self.resident === view, self.lastUsed == stamp,
+                      let self, self.resident === view, self.lastUsed == stamp, self.pageID == document,
                       stillInactive(), !view.canGoBack, !view.canGoForward, !view.isLoading, view.url == url,
                       !self.isInWebFullscreen, self.page.url == url else { return }
                 self.resumeOffset = view.scrollView.contentOffset.y
@@ -2076,6 +2104,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         }
         let webView = WKWebView(frame: .zero, configuration: cfg)
         resident = webView
+        if dl?.focusedTab === self { dl?.activeWebView = webView }
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
         configureScripts()
         webView.navigationDelegate = self; webView.uiDelegate = self; webView.scrollView.delegate = self
@@ -2198,11 +2227,19 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         }
         // Fallback so zoom animation never stalls if WebKit delays snapshot
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { finish() }
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        let document = pageID
+        let address = webView.url
         let config = WKSnapshotConfiguration()
         config.snapshotWidth = NSNumber(value: Double(min(220, webView.bounds.width)))
-        webView.takeSnapshot(with: config) { [weak self] img, _ in
+        webView.takeSnapshot(with: config) { [weak self, weak webView] img, _ in
             DispatchQueue.main.async {
-                if let img = img { self?.snapshot = img }
+                if let self, let img, let webView, self.resident === webView,
+                   self.previewGeneration == generation, self.pageID == document,
+                   webView.url == address, !self.isStartPage {
+                    self.snapshot = img
+                }
                 finish()
             }
         }
@@ -2409,6 +2446,35 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     }
 }
 
+// Decode before publishing the store so a late read cannot overwrite edits.
+struct AvLaunchRecords {
+    var invalidLists = Set<String>()
+    var session: AvSession?
+    var favorites: [AvFavorite]?
+    var history: [AvHistoryEntry]?
+    var reading: [AvReadingItem]?
+
+    init() {
+        favorites = storedList([AvFavorite].self, "av_fav_v2")
+        history = storedList([AvHistoryEntry].self, "av_hist_v2")
+        reading = storedList([AvReadingItem].self, "av_read_v2")
+        if UserDefaults.standard.object(forKey: "av_restore_tabs") as? Bool ?? true {
+            session = AvSession.read()
+        }
+    }
+
+    private mutating func storedList<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
+        guard let data = AvRecords.read(name) else { return nil }
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch {
+            invalidLists.insert(name)
+            NSLog("Avenger could not decode a browser list")
+            return nil
+        }
+    }
+
+}
+
 final class AvBrowserStore: ObservableObject {
     @Published var restoreSession = UserDefaults.standard.object(forKey: "av_restore_tabs") as? Bool ?? true {
         didSet {
@@ -2531,7 +2597,7 @@ final class AvBrowserStore: ObservableObject {
     var currentTabs: [AvTab] { isPrivate ? privateTabs : normalTabs }
     var activeTab: AvTab { isPrivate ? (privateTabs.first(where: { $0.id == activePrivateID }) ?? privateTabs[0]) : (normalTabs.first(where: { $0.id == activeNormalID }) ?? normalTabs[0]) }
 
-    init(dl: AvDownloadManager) {
+    init(dl: AvDownloadManager, records: AvLaunchRecords) {
         self.dl = dl
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback); try? AVAudioSession.sharedInstance().setActive(true)
         let d = UserDefaults.standard.bool(forKey: "av_dark_v2")
@@ -2542,8 +2608,8 @@ final class AvBrowserStore: ObservableObject {
         let n0 = AvTab(isPrivate: false, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         let p0 = AvTab(isPrivate: true, dark: d, mobile: false, adBlock: ad, downloadPDFs: pdf, dl: dl)
         normalTabs = [n0]; privateTabs = [p0]; activeNormalID = n0.id; activePrivateID = p0.id
-        loadData()
-        if restoreSession, let archive = AvSession.read() {
+        loadData(records)
+        if restoreSession, let archive = records.session, archive.pages.indices.contains(archive.selected) {
             isMobileMode = archive.mobile
             normalTabs = archive.pages.map { entry in
                 let tab = AvTab(isPrivate: false, dark: d, mobile: archive.mobile, adBlock: ad, downloadPDFs: pdf, dl: dl)
@@ -2555,8 +2621,13 @@ final class AvBrowserStore: ObservableObject {
         allTabs.forEach { wire($0) }
         bind()
         let center = NotificationCenter.default
+        center.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in self?.saveSession() }.store(in: &lifecycle)
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
-            .sink { [weak self] _ in self?.saveSession(); AvRecords.flush() }.store(in: &lifecycle)
+            .sink { [weak self] _ in
+                if self?.saveWork != nil { self?.saveSession() }
+                AvRecords.flush()
+            }.store(in: &lifecycle)
         center.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in self?.trim(urgent: true) }.store(in: &lifecycle)
     }
@@ -2570,6 +2641,8 @@ final class AvBrowserStore: ObservableObject {
     }
 
     private func saveSession() {
+        saveWork?.cancel()
+        saveWork = nil
         guard restoreSession, let index = normalTabs.firstIndex(where: { $0.id == activeNormalID }) else { return }
         guard !normalTabs.contains(where: { $0.isPrivate }) else { return }
         AvSession(pages: normalTabs.map { $0.page }, selected: index, mobile: isMobileMode).save()
@@ -2578,12 +2651,13 @@ final class AvBrowserStore: ObservableObject {
     private func trim(urgent: Bool) {
         let current = activeTab
         let ordered = allTabs.sorted { $0.lastUsed > $1.lastUsed }
-        for tab in ordered.dropFirst(urgent ? 0 : 12) where tab !== current {
-            tab.snapshot = nil
+        if urgent { AvFaviconCache.shared.purgeMemory() }
+        for tab in ordered.dropFirst(urgent ? 0 : 12) where urgent || tab !== current {
+            tab.discardPreview()
         }
         guard suspendTabs else { return }
         let inactive = ordered.filter { $0 !== current && !$0.isStartPage && $0.resident != nil && (urgent || !$0.isPrivate) }
-        for tab in inactive.dropFirst(urgent ? 0 : 3) {
+        for tab in inactive.dropFirst(urgent ? 0 : 3) where dl.canRelease(tab.resident) {
             tab.suspendIfIdle { [weak self, weak tab] in
                 guard let self, let tab else { return false }
                 return self.suspendTabs && self.activeTab !== tab && self.dl.canRelease(tab.resident)
@@ -2601,8 +2675,10 @@ final class AvBrowserStore: ObservableObject {
             popup = nil
             blocked(item.key)
         }
-        activeTab.activate()
-        dl.activeWebView = activeTab.webView
+        let selected = activeTab
+        dl.focusedTab = selected
+        selected.activate()
+        dl.activeWebView = selected.resident
         scheduleSave()
         trimWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.trim(urgent: false) }
@@ -2694,23 +2770,14 @@ final class AvBrowserStore: ObservableObject {
     private var restoringLists = false
     private var invalidLists = Set<String>()
 
-    private func storedList<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
-        guard let data = AvRecords.read(name) else { return nil }
-        do { return try JSONDecoder().decode(type, from: data) }
-        catch {
-            invalidLists.insert(name)
-            NSLog("Avenger could not decode a browser list")
-            return nil
-        }
-    }
-
-    private func loadData() {
+    private func loadData(_ records: AvLaunchRecords) {
+        invalidLists = records.invalidLists
         restoringLists = true
         defer { restoringLists = false }
-        if let v = storedList([AvFavorite].self, "av_fav_v2") { favorites = v }
+        if let v = records.favorites { favorites = v }
         else { favorites = [.init(title: "Google", url: "https://www.google.com", colorHex: "#1E88E5"), .init(title: "YouTube", url: "https://www.youtube.com", colorHex: "#E91E63"), .init(title: "GitHub", url: "https://github.com", colorHex: "#2D333B"), .init(title: "Wikipedia", url: "https://www.wikipedia.org", colorHex: "#546E7A"), .init(title: "123Apps", url: "https://123apps.com", colorHex: "#29B6F6"), .init(title: "TinyWow", url: "https://tinywow.com", colorHex: "#3949AB"), .init(title: "Instagram", url: "https://www.instagram.com", colorHex: "#D81B60"), .init(title: "ChatGPT", url: "https://chatgpt.com", colorHex: "#00A884")] }
-        if let v = storedList([AvHistoryEntry].self, "av_hist_v2") { history = v }
-        if let v = storedList([AvReadingItem].self, "av_read_v2") { readingList = v }
+        if let v = records.history { history = v }
+        if let v = records.reading { readingList = v }
     }
     private func save<T: Encodable>(_ v: T, _ k: String) {
         guard !restoringLists, !invalidLists.contains(k) else { return }
@@ -3630,7 +3697,7 @@ private func avRenderStartPageSnapshot(
         downloadsCount: dlCount
     )
     let renderer = ImageRenderer(content: view)
-    renderer.scale = 1
+    renderer.scale = min(1, 240 / max(1, fullSize.width))
     return renderer.uiImage
 }
 
@@ -4212,8 +4279,12 @@ private final class AvFaviconCache {
     private init() {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskDir = base.appendingPathComponent("AvFavicons", isDirectory: true)
+        mem.countLimit = 96
+        mem.totalCostLimit = 6 * 1024 * 1024
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
     }
+
+    func purgeMemory() { mem.removeAllObjects() }
 
     private func fileURL(for key: String) -> URL {
         let safe = Data(key.utf8).base64EncodedString()
@@ -4235,7 +4306,10 @@ private final class AvFaviconCache {
     }
 
     private func finish(_ key: String, image: UIImage?) {
-        if let image { mem.setObject(image, forKey: key as NSString) }
+        if let image {
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 65536
+            mem.setObject(image, forKey: key as NSString, cost: cost)
+        }
         lock.lock()
         let callbacks = inFlight.removeValue(forKey: key) ?? []
         lock.unlock()
@@ -5601,13 +5675,35 @@ private struct AvSuggestionsTray: View {
 // MARK: - Main ContentView
 
 struct ContentView: View {
+    @State private var browser: AvBrowserStore?
+
+    var body: some View {
+        Group {
+            if let browser {
+                AvLoadedBrowser(browser: browser)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task { @MainActor in
+            guard browser == nil else { return }
+            let records = await Task.detached(priority: .userInitiated) {
+                AvLaunchRecords()
+            }.value
+            guard !Task.isCancelled, browser == nil else { return }
+            browser = AvBrowserStore(dl: AvDownloadManager.shared, records: records)
+        }
+    }
+}
+
+private struct AvLoadedBrowser: View {
     @AppStorage("bar.top") private var topBar = false
     @AppStorage("bar.theme") private var theme = AvTheme.glass
     @AppStorage("bar.mode") private var mode = "Auto"
     @State private var customize = false
     private var barAtTop: Bool { topBar && !focused && !kb.isVisible }
     private var ink: Color { theme.darkControls || focused ? .white : .primary }
-    @StateObject private var vm: AvBrowserStore
+    @ObservedObject private var vm: AvBrowserStore
     @StateObject private var dl: AvDownloadManager
     @StateObject private var kb = AvKeyboardObserver()
     @StateObject private var suggestions = AvSuggestionEngine()
@@ -5639,10 +5735,9 @@ struct ContentView: View {
     @State private var qlFile: AvExportURL?
     @State private var shotResult: AvScreenshotResult?
 
-    init() {
-        let manager = AvDownloadManager.shared
-        _dl = StateObject(wrappedValue: manager)
-        _vm = StateObject(wrappedValue: AvBrowserStore(dl: manager))
+    init(browser: AvBrowserStore) {
+        _dl = StateObject(wrappedValue: AvDownloadManager.shared)
+        _vm = ObservedObject(wrappedValue: browser)
     }
 
     private var permissionControls: some View {
