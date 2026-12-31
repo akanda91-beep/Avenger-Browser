@@ -294,14 +294,25 @@ private extension Color {
 private struct AvGlassMod: ViewModifier {
     var circle = false
     var dark = false
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    @ViewBuilder private func plate<S: InsettableShape>(_ shape: S) -> some View {
+        ZStack {
+            if opaque || contrast == .increased {
+                shape.fill(Color(white: dark ? 0.10 : 0.20))
+            } else {
+                shape.fill(.regularMaterial)
+                shape.fill(Color.black.opacity(dark ? 0.52 : 0.40))
+            }
+            shape.strokeBorder(AvDesign.edge, lineWidth: 0.8)
+        }
+        .shadow(color: .black.opacity(0.16), radius: 7, y: 3)
+    }
+
     func body(content: Content) -> some View {
-        let stroke = LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.12), .white.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing)
-        if circle {
-            content.background(ZStack { Circle().fill(.ultraThinMaterial); Circle().fill(dark ? Color.black.opacity(0.34) : Color.white.opacity(0.08)) })
-                .overlay(Circle().strokeBorder(stroke, lineWidth: 0.9)).shadow(color: .black.opacity(0.25), radius: 8, y: 4)
-        } else {
-            content.background(ZStack { Capsule().fill(.ultraThinMaterial); Capsule().fill(dark ? Color.black.opacity(0.36) : Color.white.opacity(0.08)) })
-                .overlay(Capsule().strokeBorder(stroke, lineWidth: 0.9)).shadow(color: .black.opacity(0.28), radius: 10, y: 5)
+        content.background {
+            if circle { plate(Circle()) } else { plate(Capsule()) }
         }
     }
 }
@@ -2808,7 +2819,8 @@ private struct AvAddressField: UIViewRepresentable {
         tf.delegate = context.coordinator
         tf.textColor = .white
         tf.tintColor = .systemBlue
-        tf.font = .systemFont(ofSize: 16)
+        tf.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16), maximumPointSize: 24)
+        tf.adjustsFontForContentSizeCategory = true
         tf.keyboardType = .webSearch
         tf.returnKeyType = .go
         tf.autocapitalizationType = .none
@@ -3008,7 +3020,7 @@ private struct AvPopupPill: View {
 
     private func choice(_ open: Bool) -> some View {
         Button {
-            UISelectionFeedbackGenerator().selectionChanged()
+            if UserDefaults.standard.object(forKey: "av.design.haptics") as? Bool ?? true { UISelectionFeedbackGenerator().selectionChanged() }
             vm.resolve(item, open: open)
         } label: {
             Text(open ? "Open ↗" : "Block")
@@ -3186,17 +3198,17 @@ private struct AvSettingsSheet: View {
     @AppStorage("av.search") private var provider = AvSearchProvider.google
     @AppStorage("cinema.resume") private var resume = true
     @AppStorage("cinema.next") private var next = false
-    @AppStorage("bar.theme") private var themeName = AvTheme.glass.rawValue
-    private var accent: Color { (AvTheme(rawValue: themeName) ?? .glass).accent }
+    var palette = AvPalette()
+    private var accent: Color { palette.accent }
     private func matches(_ text: String) -> Bool { search.isEmpty || text.localizedCaseInsensitiveContains(search) }
 
     private func card(_ title: String, _ status: String, _ symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Image(systemName: symbol).font(.title2).foregroundColor(accent)
-            Text(title).font(.headline)
+            Text(title).font(AvDesign.title)
             Text(status).font(.footnote).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            .background(accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 18))
+            .background(accent.opacity(0.11), in: AvDesign.card)
     }
 
     @ViewBuilder private func row<Destination: View>(_ name: String, _ symbol: String, _ color: Color, _ keywords: String = "", @ViewBuilder destination: () -> Destination) -> some View {
@@ -3208,7 +3220,7 @@ private struct AvSettingsSheet: View {
                     Text(name)
                 } icon: {
                     Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                        .frame(width: 29, height: 29).background(color, in: RoundedRectangle(cornerRadius: 7))
+                        .frame(width: 29, height: 29).background(color.gradient, in: AvDesign.tile)
                 }
             }
         }
@@ -3428,6 +3440,7 @@ private struct AvVideoPickerSheet: View {
 }
 
 private struct AvDownloadsSheet: View {
+    var palette = AvPalette()
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var dl: AvDownloadManager
     var onOpenSource: (String) -> Void
@@ -3516,7 +3529,7 @@ private struct AvDownloadsSheet: View {
                     tools
                 }
             }
-            .tint(.teal)
+            .tint(palette.accent)
             .confirmationDialog("Delete \(removing.count) downloads and their files?", isPresented: Binding(get: { !removing.isEmpty }, set: { if !$0 { removing = [] } }), titleVisibility: .visible, presenting: removing) { files in
                 Button("Delete", role: .destructive) { for file in files { dl.delete(file) } }
                 Button("Cancel", role: .cancel) {}
@@ -3646,6 +3659,7 @@ private struct AvAddFavSheet: View {
 // MARK: - Start Page & Tab Switcher
 
 private func avHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+    guard UserDefaults.standard.object(forKey: "av.design.haptics") as? Bool ?? true else { return }
     UIImpactFeedbackGenerator(style: style).impactOccurred()
 }
 
@@ -4658,7 +4672,7 @@ private struct AvStartPage: View {
                     Button { onOpen(item.url) } label: {
                         VStack(spacing: 7) {
                             AvFavTile(item: item, size: columns == 5 ? 48 : (columns == 4 ? 60 : 68))
-                            Text(item.title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(height: 32, alignment: .top)
+                            Text(item.title).font(.caption.weight(.semibold)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.center).frame(minHeight: 32, alignment: .top)
                         }
                     }
                     .contextMenu {
@@ -4675,7 +4689,7 @@ private struct AvStartPage: View {
                         Spacer()
                         Text("\(dl.activeCount) active · \(dl.items.count) total").font(.subheadline)
                         Image(systemName: "chevron.right")
-                    }.padding().background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 18))
+                    }.padding().background(Color.black.opacity(0.32), in: AvDesign.card)
                 }
             }
             Button { customizing = true } label: {
@@ -4860,15 +4874,6 @@ private struct AvSugHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
-    }
-}
-
-private struct AvSuggestionRowPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .opacity(configuration.isPressed ? 0.84 : 1.0)
-            .animation(.spring(response: 0.18, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 
@@ -5415,7 +5420,7 @@ private struct AvSuggestionRowView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(AvSuggestionRowPressStyle())
+                .buttonStyle(AvPressStyle())
 
                 Button { onFill(item) } label: {
                     Image(systemName: "arrow.up.left")
@@ -5423,7 +5428,7 @@ private struct AvSuggestionRowView: View {
                         .foregroundColor(.white.opacity(0.68))
                         .frame(width: 30, height: 30)
                 }
-                .buttonStyle(AvSuggestionRowPressStyle())
+                .buttonStyle(AvPressStyle())
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -5531,7 +5536,7 @@ private struct AvSuggestionsTray: View {
                                             .frame(width: 52)
                                     }
                                 }
-                                .buttonStyle(AvSuggestionRowPressStyle())
+                                .buttonStyle(AvPressStyle())
                             }
                         }
                         .padding(.horizontal, 14)
@@ -5562,7 +5567,7 @@ private struct AvSuggestionsTray: View {
                                     .padding(.vertical, 6)
                                     .background(Capsule().fill(.white.opacity(0.12)))
                                 }
-                                .buttonStyle(AvSuggestionRowPressStyle())
+                                .buttonStyle(AvPressStyle())
                             }
                         }
                         .padding(.horizontal, 14)
@@ -5588,7 +5593,7 @@ private struct AvSuggestionsTray: View {
                     .padding(.vertical, 10)
                     .background(Capsule().fill(.white.opacity(0.11)))
                 }
-                .buttonStyle(AvSuggestionRowPressStyle())
+                .buttonStyle(AvPressStyle())
                 .padding(.horizontal, 12)
             }
         }
@@ -5698,11 +5703,13 @@ struct ContentView: View {
 
 private struct AvLoadedBrowser: View {
     @AppStorage("bar.top") private var topBar = false
-    @AppStorage("bar.theme") private var theme = AvTheme.glass
+    var palette = AvPalette()
+    private var theme: AvTheme { palette.theme }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("bar.mode") private var mode = "Auto"
     @State private var customize = false
     private var barAtTop: Bool { topBar && !focused && !kb.isVisible }
-    private var ink: Color { theme.darkControls || focused ? .white : .primary }
+    private var ink: Color { focused ? .white : theme.ink }
     @ObservedObject private var vm: AvBrowserStore
     @StateObject private var dl: AvDownloadManager
     @StateObject private var kb = AvKeyboardObserver()
@@ -5787,7 +5794,7 @@ private struct AvLoadedBrowser: View {
                             isPrivate: vm.isPrivate,
                             onSelect: { item in pickSuggestion(item) },
                             onFill: { item in
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                avHaptic(.light)
                                 withAnimation(.easeOut(duration: 0.16)) { addr = item.fillText }
                                 suggestions.update(
                                     query: item.fillText,
@@ -5809,7 +5816,7 @@ private struct AvLoadedBrowser: View {
                     if !barAtTop && !focused && !showTabs { permissionControls }
                     if compactPill {
                         Button { vm.activeTab.isScrolledCompact = false; if kb.isVisible { focused = true; addr = vm.activeTab.urlString } } label: {
-                            Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(ink).lineLimit(1).padding(.horizontal, 18).frame(height: 36).background { theme.surface.clipShape(Capsule()) }.shadow(radius: 4)
+                            Text(vm.activeTab.displayHost.isEmpty ? "Search" : vm.activeTab.displayHost).font(.system(size: 14, weight: .semibold)).foregroundColor(ink).lineLimit(1).padding(.horizontal, 18).frame(minHeight: 36).modifier(AvBarStyle(theme: theme)).frame(minHeight: 44).contentShape(Capsule())
                         }.buttonStyle(.plain).padding(.bottom, 10)
                     } else {
                         bottomBar.padding(.horizontal, 14).padding(.vertical, 5)
@@ -5877,6 +5884,7 @@ private struct AvLoadedBrowser: View {
 
         }
         .statusBarHidden(vm.activeTab.isInWebFullscreen)
+        .tint(palette.accent)
         .preferredColorScheme(mode == "Auto" ? nil : (mode == "Light" ? .light : .dark))
         .sheet(isPresented: $customize) { AvCustomize() }
         .onChange(of: focused) { isOn in
@@ -5969,7 +5977,7 @@ private struct AvLoadedBrowser: View {
                     } label: {
                         HStack {
                             if vm.activeTab.isStartPage {
-                                Image(systemName: vm.isPrivate ? "eyeglasses" : "magnifyingglass")
+                                Image(systemName: vm.isPrivate ? "eyeglasses" : "magnifyingglass").foregroundColor(palette.onBar)
                                 Text(vm.isPrivate ? "Private search" : "Search or enter URL")
                                 Spacer()
                             } else {
@@ -5992,17 +6000,15 @@ private struct AvLoadedBrowser: View {
                     }
                 }
             }
-            .foregroundColor(ink).buttonStyle(.plain)
-            .padding(.horizontal, focused || vm.activeTab.isStartPage ? 16 : 4).frame(height: 48)
-            .background { if focused { Color.black.opacity(0.88) } else { theme.surface } }
+            .foregroundColor(ink).buttonStyle(AvPressStyle())
+            .padding(.horizontal, focused || vm.activeTab.isStartPage ? 16 : 4).frame(minHeight: 48)
             .overlay(alignment: .bottom) {
                 if vm.activeTab.isLoading && !vm.activeTab.isStartPage {
                     ProgressView(value: vm.activeTab.estimatedProgress).progressViewStyle(.linear)
-                        .tint(theme.accent).animation(.easeOut(duration: 0.18), value: vm.activeTab.estimatedProgress)
+                        .tint(palette.onBar).animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: vm.activeTab.estimatedProgress)
                 }
             }
-            .clipShape(Capsule()).overlay(Capsule().strokeBorder(.white.opacity(0.28)))
-            .shadow(color: .black.opacity(0.18), radius: 7, y: 3)
+            .modifier(AvBarStyle(theme: theme, editing: focused))
             .offset(x: barDragX)
             .contentShape(Capsule())
             .simultaneousGesture(
@@ -6052,8 +6058,9 @@ private struct AvLoadedBrowser: View {
             }.accessibilityLabel("Tabs, \(vm.currentTabs.count)")
             pageMenu.frame(maxWidth: .infinity, minHeight: 44)
         }
-        .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
-        .background { theme.surface.clipShape(Capsule()) }
+        .font(AvDesign.symbol).foregroundColor(ink).tint(ink)
+        .buttonStyle(AvPressStyle())
+        .modifier(AvBarStyle(theme: theme))
     }
 
     private var pageMenu: some View {
@@ -6122,7 +6129,7 @@ private struct AvLoadedBrowser: View {
     }
 
     private func pickSuggestion(_ item: AvAddressSuggestion) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        avHaptic(.light)
         suggestions.clear()
         focused = false
         if item.kind == .switchToTab,
@@ -6137,7 +6144,7 @@ private struct AvLoadedBrowser: View {
     }
 
     private func deleteSuggestionHistory(_ item: AvAddressSuggestion) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        avHaptic(.medium)
         let ids = Set(item.historyIDs)
         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
             vm.history.removeAll { ids.contains($0.id) }
@@ -6146,7 +6153,7 @@ private struct AvLoadedBrowser: View {
     }
 
     private func handlePasteAction() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        avHaptic(.light)
         guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
             suggestions.clear()
@@ -6460,6 +6467,7 @@ private struct AvLibraryList<Entry: AvLibraryEntry>: View {
 }
 
 private struct AvTransferStats: View {
+    var palette = AvPalette()
     let items: [AvDownloadItem]
     @State private var samples: [Double] = []
     @State private var storage = ""
@@ -6487,7 +6495,7 @@ private struct AvTransferStats: View {
                                         y: size.height * CGFloat(1 - value / peak))
                     if index == 0 { line.move(to: point) } else { line.addLine(to: point) }
                 }
-                context.stroke(line, with: .color(.teal), lineWidth: 2.5)
+                context.stroke(line, with: .color(palette.accent), lineWidth: 2.5)
             }.frame(maxWidth: 150).frame(height: 44)
         }
         .onAppear { sample() }
@@ -6596,6 +6604,7 @@ struct AvChoice {
 }
 
 private struct AvNewTransfer: View {
+    var palette = AvPalette()
     @ObservedObject var dl: AvDownloadManager
     @Environment(\.dismiss) private var dismiss
     var pending: AvPendingDownload? = nil
@@ -6698,7 +6707,7 @@ private struct AvNewTransfer: View {
                         .padding(7).background(.thinMaterial, in: Capsule())
                 }
             }.padding(10).background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.teal, lineWidth: 1.5))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.accent, lineWidth: 1.5))
             if filename.isEmpty { Text("Enter a shorter, valid name without path separators.").font(.caption).foregroundColor(.orange) }
         }
     }
@@ -6766,7 +6775,7 @@ private struct AvNewTransfer: View {
                 }.padding(18).padding(.top, 10)
             }
             actions
-        }.tint(.teal)
+        }.tint(palette.accent)
         .presentationDragIndicator(.visible)
         .presentationDetents([.height(compact && thumbnail == nil && !manual ? 330 : category == .video ? 620 : 515), .large])
         .onAppear { if name.isEmpty && !manual { name = original }; preview() }

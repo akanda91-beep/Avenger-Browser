@@ -6,13 +6,28 @@ enum AvTheme: String, CaseIterable {
     case glass = "Liquid Glass", black = "AMOLED Black", navy = "Midnight Blue"
     case red = "Avenger Red", aurora = "Aurora", minimal = "Minimal"
 
-    var accent: Color {
+    // Retain legacy raw values so existing selections survive the update.
+    case titanium = "Titanium", arctic = "Arctic", emerald = "Emerald", custom = "Custom"
+
+    var title: String {
         switch self {
-        case .red: return .red
-        case .navy: return .cyan
-        case .aurora: return .purple
-        case .minimal, .black: return .primary
-        case .glass: return Color(red: 0, green: 0.66, blue: 0.61)
+        case .black: return "Midnight"
+        case .navy: return "Ocean"
+        default: return rawValue
+        }
+    }
+
+    var rgb: Int {
+        switch self {
+        case .glass, .custom: return 0x09B7BC
+        case .black: return 0x91A3BB
+        case .navy: return 0x0DAADB
+        case .red: return 0xE63A51
+        case .aurora: return 0x9853EF
+        case .minimal: return 0x68727C
+        case .titanium: return 0x7185A4
+        case .arctic: return 0x297DCE
+        case .emerald: return 0x10986D
         }
     }
 
@@ -20,14 +35,98 @@ enum AvTheme: String, CaseIterable {
         switch self {
         case .glass: Rectangle().fill(.regularMaterial)
         case .black: Color.black
-        case .navy: Color(red: 0.04, green: 0.12, blue: 0.24)
-        case .red: Color(red: 0.18, green: 0.025, blue: 0.05)
-        case .aurora: LinearGradient(colors: [.indigo, .purple], startPoint: .leading, endPoint: .trailing)
+        case .navy: AvDesign.gradient(0x082040, 0x064768)
+        case .red: AvDesign.gradient(0x410B20, 0x7E1B2C)
+        case .aurora: AvDesign.gradient(0x332474, 0x702892)
         case .minimal: Color(uiColor: .secondarySystemBackground)
+        case .titanium: AvDesign.gradient(0x303846, 0x525B67)
+        case .arctic: AvDesign.gradient(0xFFFFFF, 0xDFEEFA)
+        case .emerald: AvDesign.gradient(0x052D2D, 0x09513F)
+        case .custom: AvCustomSurface()
         }
     }
 
-    var darkControls: Bool { self != .glass && self != .minimal }
+    var darkControls: Bool { self != .glass && self != .minimal && self != .arctic }
+    var ink: Color { self == .arctic ? Color(red: 0.05, green: 0.14, blue: 0.22) : (darkControls ? .white : .primary) }
+}
+
+enum AvDesign {
+    static let card = RoundedRectangle(cornerRadius: 19, style: .continuous)
+    static let tile = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    static let title = Font.system(.headline, design: .rounded)
+    static let symbol = Font.system(.body, design: .rounded).weight(.medium)
+    static let edge = LinearGradient(colors: [.white.opacity(0.36), .white.opacity(0.06), .white.opacity(0.19)], startPoint: .topLeading, endPoint: .bottomTrailing)
+
+    static func color(_ rgb: Int) -> Color {
+        Color(.sRGB, red: Double((rgb >> 16) & 255)/255, green: Double((rgb >> 8) & 255)/255, blue: Double(rgb & 255)/255)
+    }
+
+    static func gradient(_ first: Int, _ last: Int) -> LinearGradient {
+        LinearGradient(colors: [color(first), color(last)], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
+    // Keep the chosen hue, with separate contrast limits for light and dark surfaces.
+    static func accent(_ rgb: Int, dark: Bool) -> Color {
+        let r = Double((rgb >> 16) & 255)/255
+        let g = Double((rgb >> 8) & 255)/255
+        let b = Double(rgb & 255)/255
+        let lightness = 0.2126*r + 0.7152*g + 0.0722*b
+        let scale = dark ? min(1, 0.34 / max(0.001, 1-lightness)) : min(1, 0.37 / max(0.001, lightness))
+        let lift = dark ? 1-scale : 0
+        return Color(.sRGB, red: r*scale+lift, green: g*scale+lift, blue: b*scale+lift)
+    }
+}
+
+struct AvPalette: DynamicProperty {
+    init() {}
+    @AppStorage("bar.theme") var theme = AvTheme.glass
+    @AppStorage("av.design.accent") var customRGB = -1
+    @Environment(\.colorScheme) private var scheme
+    var rgb: Int { customRGB < 0 ? theme.rgb : customRGB }
+    var accent: Color { AvDesign.accent(rgb, dark: scheme == .dark) }
+    var onBar: Color { AvDesign.accent(rgb, dark: theme.darkControls || (theme != .arctic && scheme == .dark)) }
+}
+
+private struct AvCustomSurface: View {
+    @AppStorage("av.design.accent") private var customRGB = -1
+    var body: some View {
+        ZStack {
+            Color.black
+            AvDesign.gradient(0x233044, customRGB < 0 ? AvTheme.custom.rgb : customRGB).opacity(0.42)
+        }
+    }
+}
+
+struct AvPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.74 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+struct AvBarStyle: ViewModifier {
+    let theme: AvTheme
+    var editing = false
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), theme == .glass, !opaque, !editing, contrast == .standard {
+            content.clipShape(Capsule()).glassEffect(.regular, in: Capsule())
+        } else {
+            content.background {
+                if editing { Color(white: 0.09) }
+                else if theme == .glass && (opaque || contrast == .increased) { Color(uiColor: .secondarySystemBackground) }
+                else { theme.surface }
+            }
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(AvDesign.edge, lineWidth: 0.8).allowsHitTesting(false))
+            .shadow(color: .black.opacity(0.16), radius: 7, y: 3)
+        }
+    }
 }
 
 private final class AvPhotoWallpaper: ObservableObject {
@@ -97,15 +196,44 @@ struct AvCustomize: View {
     @State private var selection: PhotosPickerItem?
     @State private var importing = false
     @State private var failed = false
+    @AppStorage("av.design.accent") private var customRGB = -1
+    @AppStorage("av.design.haptics") private var haptics = true
+    @Environment(\.colorScheme) private var scheme
+
+    private var colorSelection: Binding<Color> {
+        Binding(get: { AvDesign.color(customRGB < 0 ? theme.rgb : customRGB) }, set: { color in
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, alpha: CGFloat = 0
+            guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &alpha) else { return }
+            func byte(_ value: CGFloat) -> Int { Int((min(1, max(0, value)) * 255).rounded()) }
+            customRGB = (byte(r) << 16) | (byte(g) << 8) | byte(b)
+        })
+    }
+
+    private var sample: some View {
+        HStack {
+            Image(systemName: "shield.lefthalf.filled").foregroundColor(AvDesign.accent(customRGB < 0 ? theme.rgb : customRGB, dark: theme.darkControls || (theme != .arctic && scheme == .dark)))
+            Spacer()
+            Text("example.com").font(.subheadline.weight(.medium))
+            Spacer()
+            Image(systemName: "arrow.clockwise")
+        }
+        .foregroundColor(theme.ink).padding(.horizontal, 16).frame(minHeight: 46)
+        .modifier(AvBarStyle(theme: theme)).accessibilityElement(children: .ignore)
+        .accessibilityLabel("Toolbar preview, \(theme.title)")
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Wallpaper") { gallery }
                 Section("Appearance") {
+                    sample
                     Picker("Theme", selection: $theme) {
-                        ForEach(AvTheme.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        ForEach(AvTheme.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
+                    ColorPicker("Accent color", selection: colorSelection, supportsOpacity: false)
+                    if customRGB >= 0 { Button("Use theme accent") { customRGB = -1 } }
+                    Toggle("Haptic feedback", isOn: $haptics)
                     Picker("Appearance", selection: $mode) {
                         ForEach(["Light", "Dark", "Auto"], id: \.self) { Text($0) }
                     }.pickerStyle(.segmented)
@@ -127,6 +255,7 @@ struct AvCustomize: View {
                     }.pickerStyle(.segmented)
                 }
             }
+            .tint(AvDesign.accent(customRGB < 0 ? theme.rgb : customRGB, dark: scheme == .dark))
             .navigationTitle("Customize").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() }.disabled(importing) }
             .interactiveDismissDisabled(importing)
@@ -147,10 +276,10 @@ struct AvCustomize: View {
                     Button { wall = name } label: {
                         AvHomeBackdrop(choice: name).frame(width: 62, height: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(wall == name ? Color.teal : .clear, lineWidth: 3))
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(wall == name ? AvDesign.accent(customRGB < 0 ? theme.rgb : customRGB, dark: scheme == .dark) : .clear, lineWidth: 3))
                     }.accessibilityLabel(name).accessibilityValue(wall == name ? "Selected" : "")
                 }
-            }.buttonStyle(.plain).disabled(importing)
+            }.buttonStyle(AvPressStyle()).disabled(importing)
         }
         .onChange(of: selection) { item in
             guard let item else { return }
