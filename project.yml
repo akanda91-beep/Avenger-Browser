@@ -39,6 +39,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Avenger Browser
+        NSFaceIDUsageDescription: "Use Face ID to unlock Avenger and your local password vault."
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
