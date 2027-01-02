@@ -207,6 +207,7 @@ struct AvHomeBackdrop: View {
 struct AvCustomize: View {
     @AppStorage("home.night") private var night = "Same"
     @AppStorage("av.shortcut") private var shortcut = "Automatic"
+    @AppStorage("bar.order") private var toolbarOrder = AvToolbar.standard
     @AppStorage("home.order") private var order = AvWidgets.standard
     @AppStorage("home.hidden") private var hidden = "Frequent|Recently Closed|Reading List"
     @Environment(\.dismiss) private var dismiss
@@ -303,8 +304,19 @@ struct AvCustomize: View {
                         }.buttonStyle(.borderless)
                     }
                 }
+                Section("Customize toolbar") {
+                    ForEach(AvToolbar.names(toolbarOrder), id: \.self) { slot in
+                        HStack {
+                            Text(slot)
+                            Spacer()
+                            Button { shift(slot, -1) } label: { Image(systemName: "arrow.left") }.accessibilityLabel("Move left")
+                            Button { shift(slot, 1) } label: { Image(systemName: "arrow.right") }.accessibilityLabel("Move right")
+                        }.buttonStyle(.borderless)
+                    }
+                    Button("Restore toolbar") { toolbarOrder = AvToolbar.standard; shortcut = "Automatic" }
+                }
                 Section("Address bar") {
-                    Picker("Middle shortcut", selection: $shortcut) {
+                    Picker("Shortcut", selection: $shortcut) {
                         ForEach(["Automatic","New Tab","Downloads","Favorites","Settings","Voice Search"], id: \.self) { Text($0) }
                     }
                     Picker("Position", selection: $top) {
@@ -321,6 +333,12 @@ struct AvCustomize: View {
         }
     }
 
+    private func shift(_ name: String, _ delta: Int) {
+        var buttons = AvToolbar.names(toolbarOrder)
+        guard let i = buttons.firstIndex(of: name), buttons.indices.contains(i + delta) else { return }
+        buttons.swapAt(i, i + delta)
+        toolbarOrder = buttons.joined(separator: "|")
+    }
     private func move(_ name: String, _ step: Int) {
         var names = AvWidgets.names(order)
         if let i = names.firstIndex(of: name), names.indices.contains(i + step) {
@@ -367,5 +385,14 @@ enum AvWidgets {
         let values = order.components(separatedBy: "|")
         let defaults = standard.components(separatedBy: "|")
         return values.count == defaults.count && Set(values) == Set(defaults) ? values : defaults
+    }
+}
+
+enum AvToolbar {
+    static let standard = "Back|Forward|Shortcut|Tabs|More"
+    static func names(_ value: String) -> [String] {
+        let buttons = value.components(separatedBy: "|")
+        let defaults = standard.components(separatedBy: "|")
+        return buttons.count == defaults.count && Set(buttons) == Set(defaults) ? buttons : defaults
     }
 }

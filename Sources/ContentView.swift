@@ -2086,7 +2086,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     var hostKey: String { (resident?.url ?? URL(string: urlString))?.host?.lowercased() ?? "" }
 
     func configureSite(_ host: String) {
-        let restricted = permissionRule?(host)?.location == false ? host : ""
+        let restricted = permissionRule?(host).location == false ? host : ""
         if restricted != locationHost { locationHost = restricted; configureScripts() }
         guard let (ads, mobile) = siteConfig?(host),
               ads != isAdBlock || mobile != isMobile else { return }
@@ -2142,6 +2142,9 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         resident = webView
         if dl?.focusedTab === self { dl?.activeWebView = webView }
         webView.configuration.userContentController.add(AvWeakHandler(self), name: "avengerVideo")
+        if !isPrivate {
+            webView.configuration.userContentController.add(AvWeakHandler(self), contentWorld: .defaultClient, name: "avSignInNotice")
+        }
         configureScripts()
         webView.navigationDelegate = self; webView.uiDelegate = self; webView.scrollView.delegate = self
         webView.allowsBackForwardNavigationGestures = true; webView.isOpaque = false; webView.backgroundColor = .systemBackground
@@ -2169,6 +2172,18 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
         guard let webView = resident else { return }
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
         let blocked: [String] = locationHost.isEmpty ? [] : [locationHost]
+        if !isPrivate {
+            let loginNotice = """
+            document.addEventListener('submit', function(e) {
+                if (!e.isTrusted || !window.isSecureContext || location.protocol !== 'https:' || window.top !== window) return;
+                const form = e.target;
+                if (form instanceof HTMLFormElement && form.querySelector('input[type=password]') &&
+                    new URL(form.action, location.href).origin === location.origin)
+                    window.webkit.messageHandlers.avSignInNotice.postMessage(true);
+            },true);
+            """
+            ucc.addUserScript(WKUserScript(source: loginNotice, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+        }
         if let data = try? JSONEncoder().encode(blocked), let hosts = String(data: data, encoding: .utf8) {
             let script = "if(" + hosts + ".includes(location.hostname.toLowerCase())){try{Object.defineProperty(navigator,'geolocation',{value:undefined,configurable:false})}catch{}}"
             ucc.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -2191,7 +2206,15 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func enterFullscreen() { webView.evaluateJavaScript("if(window.__avengerEnterVideoFullscreen)window.__avengerEnterVideoFullscreen();", completionHandler: nil) }
     func refreshVideos() { detectedVideos.removeAll(); activeVideoHeight = 0; activeVideoSrc = ""; activeVideoDuration = 0; webView.evaluateJavaScript("if(window.__avengerResetAndRescan)window.__avengerResetAndRescan();", completionHandler: nil) }
 
+    var loginNotice: ((String) -> Void)?
     func handleMessage(_ msg: WKScriptMessage) {
+        if msg.name == "avSignInNotice" {
+            if !isPrivate, msg.frameInfo.isMainFrame, msg.webView === resident,
+               msg.frameInfo.securityOrigin.protocol == "https", msg.frameInfo.securityOrigin.host.lowercased() == hostKey,
+               resident?.hasOnlySecureContent == true, resident?.url?.port == nil, !hostKey.isEmpty,
+               UserDefaults.standard.bool(forKey: "vault.ask") { loginNotice?(hostKey) }
+            return
+        }
         guard let b = msg.body as? [String: Any], let t = b["type"] as? String else { return }
         switch t {
         case "stream":
@@ -2801,7 +2824,14 @@ final class AvBrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
         activeObs = activeTab.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.objectWillChange.send() }
     }
+    @Published var loginSite = ""
+    private var lastLoginPrompt = Date.distantPast
     private func wire(_ t: AvTab) {
+        t.loginNotice = { [weak self, weak t] host in
+            guard let self, let t, self.activeTab === t, !self.isPrivate, Date().timeIntervalSince(self.lastLoginPrompt) > 30 else { return }
+            self.lastLoginPrompt = Date()
+            self.loginSite = host
+        }
         if !t.isPrivate { t.sessionChanged = { [weak self] in self?.scheduleSave() } }
         if !t.isPrivate { t.onHistory = { [weak self] ti, u in DispatchQueue.main.async { self?.recordHistory(ti, u) } } }
         t.permissionRule = { [weak self, weak t] host in self?.rule(host, t?.isPrivate ?? true) ?? AvSiteRule() }
@@ -3142,6 +3172,7 @@ private struct AvPopupPicker: View {
 }
 
 private struct AvPopupPill: View {
+    @State private var countdown = false
     @ObservedObject var vm: AvBrowserStore
     let item: AvPopup
     @State private var offset: CGFloat = 0
@@ -3179,6 +3210,15 @@ private struct AvPopupPill: View {
         .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 6)
         .foregroundColor(.white)
         .background(Color(white: 0.12).opacity(0.96), in: Capsule())
+        .overlay(alignment: .bottomLeading) {
+            if !reduced {
+                GeometryReader { proxy in
+                    Capsule().fill(Color.mint).frame(width: max(0, proxy.size.width - 44), height: 2)
+                        .scaleEffect(x: countdown ? 0 : 1, y: 1, anchor: .leading)
+                        .offset(x: 22, y: max(0,proxy.size.height - 4))
+                }.allowsHitTesting(false)
+            }
+        }.onAppear { withAnimation(.linear(duration: 5)) { countdown = true } }
         .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
         .offset(x: offset)
         .opacity(max(0, 1 - Double(abs(offset)) / 310))
@@ -3613,6 +3653,7 @@ private struct AvStoragePanel: View {
     @State private var sizes = [UUID:Int64]()
     @State private var duplicate = Set<UUID>()
     @State private var cache = 0
+    @State private var webCache: Int64?
     @State private var cookies = 0
     @State private var scanning = false
     @State private var stale: [URL] = []
@@ -3634,7 +3675,7 @@ private struct AvStoragePanel: View {
         store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeDiskCache,WKWebsiteDataTypeMemoryCache]) { cache = $0.count }
         store.httpCookieStore.getAllCookies { cookies = $0.count }
         Task { @MainActor in
-            let report = await Task.detached(priority: .utility) { () -> ([UUID:Int64],Set<UUID>,[URL]) in
+            let report = await Task.detached(priority: .utility) { () -> ([UUID:Int64],Set<UUID>,[URL],Int64?) in
                 var measured = [UUID:Int64]()
                 var candidates = [Int64:[URL]]()
                 var matching = Set<UUID>()
@@ -3653,9 +3694,21 @@ private struct AvStoragePanel: View {
                           v.isRegularFile == true, v.isSymbolicLink != true, let date = v.contentModificationDate else { return false }
                     return date.timeIntervalSinceNow < -604800
                 }
-                return (measured,matching,old)
+                var webBytes: Int64?
+                if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    let keys: [URLResourceKey] = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]
+                    for path in ["WebKit", (Bundle.main.bundleIdentifier ?? "Avenger") + "/WebKit"] {
+                        let root = caches.appendingPathComponent(path, isDirectory: true)
+                        guard let iterator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+                        for case let file as URL in iterator {
+                            guard let v = try? file.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, v.isSymbolicLink != true, let length = v.fileSize else { continue }
+                            webBytes = (webBytes ?? 0) + Int64(length)
+                        }
+                    }
+                }
+                return (measured,matching,old,webBytes)
             }.value
-            sizes = report.0; duplicate = report.1; stale = report.2; scanning = false
+            webCache = report.3; sizes = report.0; duplicate = report.1; stale = report.2; scanning = false
         }
     }
     private func row(_ file: AvDownloadItem) -> some View {
@@ -3696,6 +3749,8 @@ private struct AvStoragePanel: View {
                 else { Button("Refresh storage", action: scan) }
             }
             Section("Browser data") {
+                LabeledContent("WebKit cache on disk", value: webCache.map { avFmtBytes($0) } ?? "Unavailable")
+                Text("Includes only files visible inside this app’s cache folder.").font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Sites with cached data", value: String(cache))
                 LabeledContent("Cookies", value: String(cookies))
                 LabeledContent("History", value: String(vm.history.count))
@@ -6275,12 +6330,35 @@ private struct AvSuggestionsTray: View {
 // MARK: - Main ContentView
 
 struct ContentView: View {
+    @State private var browser: AvBrowserStore?
+
+    var body: some View {
+        Group {
+            if let browser {
+                AvLoadedBrowser(browser: browser)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task { @MainActor in
+            guard browser == nil else { return }
+            let records = await Task.detached(priority: .userInitiated) {
+                AvLaunchRecords()
+            }.value
+            guard !Task.isCancelled, browser == nil else { return }
+            browser = AvBrowserStore(dl: AvDownloadManager.shared, records: records)
+        }
+    }
+}
+
+private struct AvLoadedBrowser: View {
     @AppStorage("av.lessMotion") private var lessMotion = false
     @AppStorage("av.shortcut") private var shortcut = "Automatic"
     @State private var quick = false
     @State private var voice = false
     @State private var reader = false
     @State private var vault = false
+    @State private var savedSite = ""
     @State private var afterQuick: (() -> Void)?
     private var centerIcon: String {
         switch shortcut {
@@ -6360,28 +6438,7 @@ struct ContentView: View {
             }
         }
     }
-    @State private var browser: AvBrowserStore?
 
-    var body: some View {
-        Group {
-            if let browser {
-                AvLoadedBrowser(browser: browser)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task { @MainActor in
-            guard browser == nil else { return }
-            let records = await Task.detached(priority: .userInitiated) {
-                AvLaunchRecords()
-            }.value
-            guard !Task.isCancelled, browser == nil else { return }
-            browser = AvBrowserStore(dl: AvDownloadManager.shared, records: records)
-        }
-    }
-}
-
-private struct AvLoadedBrowser: View {
     @AppStorage("bar.top") private var topBar = false
     var palette = AvPalette()
     private var theme: AvTheme { palette.theme }
@@ -6579,7 +6636,19 @@ private struct AvLoadedBrowser: View {
         .sheet(isPresented: $quick, onDismiss: { let action = afterQuick; afterQuick = nil; action?() }) { quickPanel }
         .sheet(isPresented: $reader) { if let page = vm.activeTab.resident { AvReaderSheet(page: page) } }
         .sheet(isPresented: $voice) { AvVoiceSheet { query in if let url = AvSearchProvider.current.url(query) { openURL(url.absoluteString) } } }
-        .sheet(isPresented: $vault) { NavigationStack { AvPasswords(site: vm.activeTab.hostKey).navigationTitle("Passwords") } }
+        .sheet(isPresented: $vault, onDismiss: { savedSite = "" }) {
+            NavigationStack {
+                AvPasswords(site: savedSite.isEmpty ? vm.activeTab.hostKey : savedSite, page: savedSite.isEmpty ? vm.activeTab.resident : nil)
+                    .navigationTitle("Passwords")
+                    .toolbar { Button("Done") { vault = false } }
+            }
+        }
+        .alert("Save or update a login?", isPresented: Binding(get: { !vm.loginSite.isEmpty }, set: { if !$0 { vm.loginSite = "" } }), presenting: vm.loginSite) { host in
+            Button("Open Vault") { savedSite = host; vault = true }
+            Button("Not Now", role: .cancel) {}
+        } message: { host in
+            Text("A sign-in form was submitted on \(host). Add a login or select an account to update it. Avenger did not read the password.")
+        }
         .transaction { if lessMotion { $0.disablesAnimations = true; $0.animation = nil } }
         .sheet(isPresented: $showAddFav) { AvAddFavSheet(title: vm.activeTab.isStartPage ? "" : vm.activeTab.title, url: vm.activeTab.isStartPage ? "" : vm.activeTab.urlString) { vm.addFav($0, $1) } }
         .sheet(isPresented: $showShare) { if let u = URL(string: vm.activeTab.urlString) { AvShareSheet(items: [u]) } }
@@ -6744,8 +6813,19 @@ private struct AvLoadedBrowser: View {
             )
     }
 
+    @AppStorage("bar.order") private var barOrder = AvToolbar.standard
     private var navigationRow: some View {
         HStack(spacing: 0) {
+            ForEach(AvToolbar.names(barOrder), id: \.self) { slot in
+                buttonForSlot(slot)
+            }
+        }
+        .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
+        .frame(height: 44)
+    }
+    @ViewBuilder private func buttonForSlot(_ slot: String) -> some View {
+        switch slot {
+        case "Back":
             Button { vm.activeTab.goBackOrHome() } label: {
                 Image(systemName: "chevron.left")
                     .opacity(vm.activeTab.isStartPage ? 0.32 : 1)
@@ -6753,13 +6833,15 @@ private struct AvLoadedBrowser: View {
             }
             .disabled(vm.activeTab.isStartPage).accessibilityLabel("Back").contextMenu { travel(true) }
 
-            Button { vm.activeTab.webView.goForward() } label: {
+case "Forward":
+                        Button { vm.activeTab.webView.goForward() } label: {
                 Image(systemName: "chevron.right")
                     .opacity(vm.activeTab.canGoForward ? 1 : 0.32)
                     .avDockTarget()
             }
             .disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward").contextMenu { travel(false) }
 
+            case "Shortcut":
             Button(action: centerTap) {
                 Image(systemName: centerIcon)
                     .font(.system(size: 17, weight: .bold))
@@ -6769,17 +6851,17 @@ private struct AvLoadedBrowser: View {
                     .avDockTarget()
             }.accessibilityLabel(shortcut == "Automatic" ? (vm.activeTab.isStartPage ? "New tab" : "Share") : shortcut)
 
+            case "Tabs":
             Button { openTabSwitcher() } label: {
                 Text(String(vm.currentTabs.count)).font(.caption.bold()).minimumScaleFactor(0.6)
                     .frame(width: 23, height: 22)
                     .overlay { RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.7).allowsHitTesting(false) }
                     .avDockTarget()
             }.accessibilityLabel("Tabs, \(vm.currentTabs.count)")
+            default:
             if vm.activeTab.isStartPage { pageMenu.frame(maxWidth: .infinity, minHeight: 44) }
             else { Button { quick = true } label: { Image(systemName: "ellipsis").avDockTarget() }.accessibilityLabel("More options") }
         }
-        .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
-        .frame(height: 44)
     }
 
     private var pageMenu: some View {

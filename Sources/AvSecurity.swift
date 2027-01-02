@@ -1,5 +1,6 @@
 import SwiftUI
 import LocalAuthentication
+import WebKit
 import Security
 
 @MainActor
@@ -170,6 +171,39 @@ private enum AvKeychain {
 
 struct AvPasswords: View {
     var site = ""
+    var page: WKWebView? = nil
+    @AppStorage("vault.ask") private var offerSave = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var filling: AvLogin?
+    @State private var feedback = ""
+    private func fill(_ item: AvLogin) {
+        guard let page, session != nil, let url = page.url, url.scheme == "https",
+              url.host?.lowercased() == site, url.port == nil || url.port == 443,
+              page.hasOnlySecureContent, !page.isLoading, matches.contains(where: { $0.id == item.id })
+        else { feedback = "Open a secure sign-in page on the exact saved domain first."; return }
+        let script = """
+        if (location.origin !== originExpected || !window.isSecureContext || window !== top) return false;
+        const visible = f => !f.disabled && !f.readOnly && f.getClientRects().length && getComputedStyle(f).visibility === 'visible';
+        const fields = Array.from(document.querySelectorAll('input[type=password]')).filter(visible);
+        if (fields.length !== 1 || fields[0].autocomplete === 'new-password') return false;
+        const field = fields[0], form = field.form;
+        if (!form || new URL(form.action, location.href).origin !== location.origin) return false;
+        const user = Array.from(form.querySelectorAll('input[autocomplete=username],input[type=email],input[type=text],input:not([type])')).find(visible);
+        const put = (el, value) => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);
+            el.dispatchEvent(new Event('input',{bubbles:true}));
+            el.dispatchEvent(new Event('change',{bubbles:true}));
+        };
+        if (user) put(user, account);
+        if (!field.isConnected || field.form !== form || new URL(form.action, location.href).origin !== location.origin) return false;
+        put(field, secret);
+        return true;
+        """
+        page.callAsyncJavaScript(script, arguments: ["originExpected":"https://" + site,"account":item.username,"secret":item.password], in: nil, in: .defaultClient) { result in
+            if ((try? result.get()) as? Bool) == true { close(); dismiss() }
+            else { feedback = "No compatible login form found. Use iOS AutoFill or copy the login manually." }
+        }
+    }
     @AppStorage("vault.idle") private var timeout = 60
     @State private var opened = Date()
     private var matches: [AvLogin] {
@@ -195,9 +229,11 @@ struct AvPasswords: View {
                 Text("Enable AutoFill Passwords and Passkeys in iPhone Settings. Tap a supported sign-in field to use the keyboard’s password suggestions.")
             }
             Section("Avenger Vault") {
+                Toggle("Offer to save or update after sign-in", isOn: $offerSave)
+                Text("Normal tabs only. Enter credentials directly in the vault. Avenger never reads your submitted password.").font(.caption).foregroundStyle(.secondary)
                 if session == nil {
                     Button("Unlock Local Vault", action: unlock).disabled(pending != nil)
-                    Text("Manual entries stay on this device. Removing your passcode can erase access. Entries do not sync or fill websites automatically.").font(.footnote)
+                    Text("Manual entries stay on this device. Removing your passcode can erase access. Use Passwords for This Site to fill a matching HTTPS login with confirmation. Entries stay local.").font(.footnote)
                 } else {
                     Button("Lock Now", action: close)
                     Picker("Auto-lock after opening", selection: $timeout) {
@@ -210,7 +246,11 @@ struct AvPasswords: View {
                         LabeledContent("Reused", value: String(matches.filter { item in entries.contains { $0.id != item.id && $0.password == item.password } }.count))
                     }
                     TextField("Filter by website", text: $filter)
+                    if !feedback.isEmpty { Text(feedback).font(.footnote).foregroundStyle(.secondary) }
                     ForEach(matches) { entry in
+                        if page != nil && !site.isEmpty {
+                            Button { filling = entry } label: { Label("Fill " + entry.username, systemImage: "key.fill") }
+                        }
                         Button { draft = entry } label: {
                             VStack(alignment: .leading) {
                                 Text(entry.site).bold()
@@ -225,6 +265,10 @@ struct AvPasswords: View {
                 }
             }
         }
+        .confirmationDialog("Fill login on \(site)?", isPresented: Binding(get: { filling != nil }, set: { if !$0 { filling = nil } }), titleVisibility: .visible, presenting: filling) { item in
+            Button("Fill " + item.username) { fill(item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text("The website will be able to read these credentials. Review the page before signing in.") }
         .sheet(item: $draft) { entry in
             AvLoginEditor(entry: entry, existing: entries.contains { $0.id == entry.id }, commit: save)
         }
@@ -240,7 +284,7 @@ struct AvPasswords: View {
         AvLock.shared.vaultVisible = false
         pending?.invalidate(); pending = nil
         session?.invalidate(); session = nil
-        entries = []; draft = nil; filter = ""
+        entries = []; draft = nil; filling = nil; filter = ""; feedback = ""
     }
     private func unlock() {
         let auth = LAContext()
