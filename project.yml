@@ -40,6 +40,11 @@ targets:
       properties:
         CFBundleDisplayName: Avenger Browser
         NSFaceIDUsageDescription: "Use Face ID to unlock Avenger and your local password vault."
+        NSCameraUsageDescription: "Allow camera access for websites you approve."
+        NSMicrophoneUsageDescription: "Use your microphone for voice search and approved sites."
+        NSSpeechRecognitionUsageDescription: "Turn speech into a search you can review."
+        NSLocationWhenInUseUsageDescription: "Share your location when you approve website requests."
+        UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
