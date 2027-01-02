@@ -189,7 +189,10 @@ struct AvHomeBackdrop: View {
                 case "Alpine": Image("Ridges").resizable().scaledToFill().hueRotation(.degrees(155))
                 case "Ocean": LinearGradient(colors: [.cyan, .indigo, .black], startPoint: .topLeading, endPoint: .bottom)
                 case "Dusk": LinearGradient(colors: [.pink, .purple, .black], startPoint: .topTrailing, endPoint: .bottomLeading)
-                case "Black": Color.black
+                case "Ember": LinearGradient(colors: [.orange,.red,.black], startPoint: .topLeading, endPoint: .bottomTrailing)
+            case "Glacier": LinearGradient(colors: [.mint,.blue,.indigo], startPoint: .top, endPoint: .bottomTrailing)
+            case "Forest": Image("Ridges").resizable().scaledToFill().hueRotation(.degrees(85)).brightness(-0.12)
+            case "Black": Color.black
                 case "Photo":
                     if let image = photo.image { Image(uiImage: image).resizable().scaledToFill() }
                     else { Color.black }
@@ -256,7 +259,7 @@ struct AvCustomize: View {
             Form {
                 Section("Wallpaper") {
                     Picker("Dark appearance", selection: $night) {
-                        ForEach(["Same","Ridges","Ocean","Dusk","Black","Aurora","Alpine"], id: \.self) { Text($0) }
+                        ForEach(["Same","Ridges","Ocean","Dusk","Black","Aurora","Alpine","Ember","Glacier","Forest"], id: \.self) { Text($0) }
                     }
                     gallery
                     Label("Blur", systemImage: "drop")
@@ -355,7 +358,7 @@ struct AvCustomize: View {
                         if importing { ProgressView() } else { Image(systemName: "plus").font(.title2) }
                     }.frame(width: 62, height: 92)
                 }.accessibilityLabel("Choose wallpaper from Photos")
-                ForEach(["Ridges", "Ocean", "Dusk", "Black", "Aurora", "Alpine"] + (photo.image == nil ? [] : ["Photo"]), id: \.self) { name in
+                ForEach(["Ridges", "Ocean", "Dusk", "Black", "Aurora", "Alpine", "Ember", "Glacier", "Forest"] + (photo.image == nil ? [] : ["Photo"]), id: \.self) { name in
                     Button { wall = name } label: {
                         AvHomeBackdrop(choice: name).frame(width: 62, height: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 12))

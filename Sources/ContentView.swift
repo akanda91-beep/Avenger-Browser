@@ -9,8 +9,8 @@ import Network
 import UniformTypeIdentifiers
 import Photos
 import QuickLook
-#if canImport(VLCKitSPM)
-import VLCKitSPM
+#if canImport(VLCKit)
+import VLCKit
 #endif
 
 
@@ -102,6 +102,7 @@ struct AvDownloadItem: Identifiable, Codable, Equatable {
     var replaceName: String? = nil
     var wifiRequired: Bool? = nil
     var exportAfter: Bool? = nil
+    var folderBookmark: Data? = nil
     var extractWhenDone: Bool? = nil
     var errorMessage: String?
     var targetCompressHeight: Int?
@@ -925,6 +926,27 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                     result.title = old.localFileName
                     items.removeAll { $0.id == oldID }
                 } catch { result.statusNote = "Could not replace original. Saved separately." }
+            }
+        }
+        if let bookmark = result.folderBookmark {
+            result.folderBookmark = nil
+            let source = fileURL(for: result)
+            Task { @MainActor in
+                let success = await Task.detached(priority: .utility) {
+                    do {
+                        var stale = false
+                        let url = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+                        guard !stale, url.startAccessingSecurityScopedResource() else { return false }
+                        defer { url.stopAccessingSecurityScopedResource() }
+                        let dest = AvFile.uniqueURL(in: url, filename: source.lastPathComponent)
+                        try FileManager.default.copyItem(at: source, to: dest)
+                        return true
+                    } catch { return false }
+                }.value
+                if !success, let index = items.firstIndex(where: { $0.id == id }) {
+                    items[index].statusNote = "Folder copy failed. Your download is in Avenger. Tap Files to export."
+                    save()
+                }
             }
         }
         result.replacing = nil
@@ -2067,6 +2089,8 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     var onHistory: ((String, String) -> Void)?
     var onOpenPicker: (() -> Void)?
     var onBlockedAd: (() -> Void)?
+    var onTracker: (() -> Void)?
+    var deniedLocations: (() -> [String])?
     func reloadIfResident() { resident?.reload() }
     var onPopup: ((URLRequest, Bool) -> Void)?
     var siteConfig: ((String) -> (Bool, Bool))?
@@ -2171,7 +2195,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func configureScripts() {
         guard let webView = resident else { return }
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
-        let blocked: [String] = locationHost.isEmpty ? [] : [locationHost]
+        let blocked = deniedLocations?() ?? []
         if !isPrivate {
             let loginNotice = """
             document.addEventListener('submit', function(e) {
@@ -2185,7 +2209,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             ucc.addUserScript(WKUserScript(source: loginNotice, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         }
         if let data = try? JSONEncoder().encode(blocked), let hosts = String(data: data, encoding: .utf8) {
-            let script = "if(" + hosts + ".includes(location.hostname.toLowerCase())){try{Object.defineProperty(navigator,'geolocation',{value:undefined,configurable:false})}catch{}}"
+            let script = "if(" + (locationHost.isEmpty ? "false" : "true") + " || " + hosts + ".includes(location.hostname.toLowerCase())){try{Object.defineProperty(navigator,'geolocation',{value:undefined,configurable:false})}catch{}}"
             ucc.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
         webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = false; webView.configuration.preferences.isElementFullscreenEnabled = true
@@ -2409,6 +2433,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
             let main = nav.targetFrame?.isMainFrame ?? false, h = (u.host ?? "").lowercased()
             if nav.targetFrame == nil { decisionHandler(.allow, preferences); return }
             if !main && isAdBlock && AvAdBlockerEngine.isAdURL(u) {
+                if ["google-analytics.com","googletagmanager.com","doubleclick.net","criteo.com"].contains(where: { h == $0 || h.hasSuffix("." + $0) }) { onTracker?() }
                 onBlockedAd?()
                 decisionHandler(.cancel, preferences)
                 return
@@ -2731,6 +2756,9 @@ final class AvBrowserStore: ObservableObject {
                 if self?.saveWork != nil { self?.saveSession() }
                 AvRecords.flush()
             }.store(in: &lifecycle)
+        center.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.trim(urgent: false) }.store(in: &lifecycle)
         center.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in self?.trim(urgent: true) }.store(in: &lifecycle)
     }
@@ -2834,6 +2862,14 @@ final class AvBrowserStore: ObservableObject {
         }
         if !t.isPrivate { t.sessionChanged = { [weak self] in self?.scheduleSave() } }
         if !t.isPrivate { t.onHistory = { [weak self] ti, u in DispatchQueue.main.async { self?.recordHistory(ti, u) } } }
+        t.deniedLocations = { [weak self, weak t] in
+            guard let self, let t else { return [] }
+            return (t.isPrivate ? self.temporary : self.rules).compactMap { $0.value.location == false ? $0.key : nil }
+        }
+        t.onTracker = { [weak self, weak t] in
+            guard let self, let t else { return }
+            self.counts[self.countKey(t), default: AvCounts()].trackers += 1
+        }
         t.permissionRule = { [weak self, weak t] host in self?.rule(host, t?.isPrivate ?? true) ?? AvSiteRule() }
         t.onOpenPicker = { [weak self] in DispatchQueue.main.async { self?.showVideoPicker = true } }
         t.siteConfig = { [weak self, weak t] host in
@@ -3148,6 +3184,7 @@ struct AvSiteRule: Codable, Equatable {
 }
 
 struct AvCounts {
+    var trackers = 0
     var ads = 0
     var popups = 0
 }
@@ -3318,7 +3355,7 @@ private struct AvPermissionsOverlay: View {
                     Divider()
                 Label(vm.activeTab.resident?.hasOnlySecureContent == true && vm.activeTab.resident?.url?.scheme == "https" ? "HTTPS • secure content" : "Secure connection unconfirmed", systemImage: "lock").font(.caption)
                     AvSiteControls(vm: vm, host: host)
-                    Text("\(stats.ads) ads blocked · \(stats.popups) pop-ups blocked")
+                    Text("\(stats.ads) ads · \(stats.trackers) tracking frames · \(stats.popups) pop-ups blocked")
                         .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                         .padding(8).background(Color.secondary.opacity(0.1), in: Capsule())
                     Button { panel = false; settings = true } label: { Label("All Settings", systemImage: "gearshape") }
@@ -3373,6 +3410,10 @@ private struct AvPrivacySettings: View {
 }
 
 private struct AvSettingsSheet: View {
+    @AppStorage("cinema.autoPiP") private var autoPiP = false
+    @AppStorage("cinema.background") private var audioBackground = false
+    @AppStorage("cinema.rate") private var speedDefault = 1.0
+    @AppStorage("cinema.language") private var audioPreference = ""
     @AppStorage("av.autoBudget") private var automatic = true
     @AppStorage("av.idle") private var idle = 5
     @AppStorage("av.energy") private var energy = "Auto"
@@ -3456,7 +3497,15 @@ private struct AvSettingsSheet: View {
     @ViewBuilder private func row<Destination: View>(_ name: String, _ symbol: String, _ color: Color, _ keywords: String = "", @ViewBuilder destination: () -> Destination) -> some View {
         if matches(name + " " + keywords) {
             NavigationLink {
-                destination().navigationTitle(name).navigationBarTitleDisplayMode(.inline)
+                destination().safeAreaInset(edge: .top, spacing: 0) {
+                        HStack(spacing: 12) {
+                            Image(systemName: symbol).font(.title2).accessibilityHidden(true)
+                            Text(name).font(.headline)
+                            Spacer()
+                        }.padding().foregroundColor(.white)
+                        .background(LinearGradient(colors: [color, .indigo], startPoint: .leading, endPoint: .trailing))
+                        .clipShape(AvDesign.card).padding(.horizontal).padding(.vertical, 6)
+                    }.navigationBarTitleDisplayMode(.inline)
             } label: {
                 Label {
                     LabeledContent(name, value: detail(name))
@@ -3519,7 +3568,9 @@ private struct AvSettingsSheet: View {
                 Form {
                     Section {
                         Label("\(AvWeek.count) ads blocked in 7 days", systemImage: "shield.lefthalf.filled").font(.headline)
-                        Picker("Protection", selection: Binding(get: { profile }, set: protection)) {
+                        LabeledContent("Known tracking frames blocked", value: String(vm.counts.values.reduce(0) { $0 + $1.trackers }))
+                    Text("This session only. Includes observed blocked frames from known tracking domains.").font(.caption).foregroundStyle(.secondary)
+                    Picker("Protection", selection: Binding(get: { profile }, set: protection)) {
                             ForEach(["Standard","Strict","Custom"], id: \.self) { Text($0) }
                         }.pickerStyle(.segmented)
                         Text("Adjust any switch for custom protection. Strict blocks pop-ups and HTTP navigation.").font(.caption)
@@ -3564,10 +3615,21 @@ private struct AvSettingsSheet: View {
                     AvQueueOptions(dl: vm.dl)
                 }
             }
-            row("Video Player", "play.fill", .purple, "resume next autoplay") {
+            row("Video Player", "play.fill", .purple, "resume next autoplay PiP picture in picture speed background audio language") {
                 Form {
                     Toggle("Remember Playback Position", isOn: $resume)
                     Toggle("Automatically Play Next", isOn: $next)
+                    Toggle("Picture in Picture on Exit", isOn: $autoPiP)
+                    Toggle("Background Audio", isOn: $audioBackground)
+                    Picker("Default Speed", selection: $speedDefault) {
+                        ForEach([0.25,0.5,0.75,1,1.25,1.5,1.75,2,2.5,3], id: \.self) { speed in
+                            Text(String(format: "%g×", speed)).tag(speed)
+                        }
+                    }
+                    Picker("Preferred Audio", selection: $audioPreference) {
+                        Text("File default").tag("")
+                        ForEach(["English","Hindi","Punjabi","Tamil","Telugu","Spanish","French"], id: \.self) { Text($0).tag($0) }
+                    }
                 }
             }
         }
@@ -3622,7 +3684,7 @@ private struct AvSettingsSheet: View {
                         Form {
                             LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-")
                             LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-")
-                            #if canImport(VLCKitSPM)
+                            #if canImport(VLCKit)
                             LabeledContent("Media Engine", value: "VLCKit")
                             #endif
                         }
@@ -3662,6 +3724,44 @@ private enum AvCacheSize {
             }
         }
         return webBytes
+    }
+}
+
+private struct AvSiteStorage: View {
+    @State private var records: [WKWebsiteDataRecord] = []
+    @State private var selected: WKWebsiteDataRecord?
+    @State private var query = ""
+    @State private var busy = false
+    private let store = WKWebsiteDataStore.default()
+    private func refresh() {
+        busy = true
+        store.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { rows in
+            records = rows.sorted { $0.displayName < $1.displayName }
+            busy = false
+        }
+    }
+    private func remove(_ row: WKWebsiteDataRecord, types: Set<String>) {
+        busy = true
+        store.removeData(ofTypes: types, for: [row]) { refresh() }
+    }
+    var body: some View {
+        List {
+            if busy { ProgressView() }
+            else if records.isEmpty { Text("No website data") }
+            ForEach(records.filter { query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) }, id: \.displayName) { row in
+                Button { selected = row } label: {
+                    VStack(alignment: .leading) {
+                        Text(row.displayName).font(.headline)
+                        Text(row.dataTypes.contains(WKWebsiteDataTypeCookies) ? "Includes cookies" : "Website storage").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.disabled(busy)
+            }
+        }.navigationTitle("Website Data").searchable(text: $query).onAppear(perform: refresh)
+        .confirmationDialog(selected?.displayName ?? "Website", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), titleVisibility: .visible, presenting: selected) { row in
+            Button("Clear cache", role: .destructive) { remove(row, types: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]) }
+            Button("Delete cookies", role: .destructive) { remove(row, types: [WKWebsiteDataTypeCookies]) }
+            Button("Delete all site data", role: .destructive) { remove(row, types: row.dataTypes) }
+        } message: { _ in Text("Removing cookies or site data may sign you out of this site.") }
     }
 }
 
@@ -3759,6 +3859,7 @@ private struct AvStoragePanel: View {
             Section("Browser data") {
                 LabeledContent("WebKit cache on disk", value: webCache.map { avFmtBytes($0) } ?? "Unavailable")
                 Text("Includes only files visible inside this app’s cache folder.").font(.caption).foregroundStyle(.secondary)
+                NavigationLink("Manage Data by Website") { AvSiteStorage() }
                 LabeledContent("Sites with cached data", value: String(cache))
                 LabeledContent("Cookies", value: String(cookies))
                 LabeledContent("History", value: String(vm.history.count))
@@ -7459,6 +7560,7 @@ private enum AvNetworkScope {
     @TaskLocal static var restrictCellular: Bool = false
 }
 struct AvChoice {
+    var folder: Data? = nil
     var wifi = false
     var export = false
     let name: String
@@ -7470,12 +7572,36 @@ struct AvChoice {
         item.extractWhenDone = extract
         item.wifiRequired = wifi
         item.exportAfter = export
+        item.folderBookmark = folder
     }
 }
 
 private struct AvNewTransfer: View {
     @State private var requireWiFi = false
     @State private var exportAfter = false
+    @State private var folder: Data?
+    @State private var destination = ""
+    @State private var pickingFolder = false
+    @State private var folderError = false
+
+    private var folderControl: some View {
+        VStack(alignment: .leading) {
+            Button(destination.isEmpty ? "Also copy to a folder…" : "Copy to " + destination) { pickingFolder = true }
+            if folder != nil {
+                Text("A copy outside Avenger is not protected by App Lock.").font(.caption)
+                Button("Remove folder") { folder = nil; destination = "" }
+            }
+        }.buttonStyle(.borderless)
+        .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+            do {
+                let url = try result.get()
+                guard url.startAccessingSecurityScopedResource() else { folderError = true; return }
+                defer { url.stopAccessingSecurityScopedResource() }
+                folder = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+                destination = url.lastPathComponent
+            } catch { folderError = true }
+        }.alert("Folder unavailable. Choose a different folder.", isPresented: $folderError) { Button("OK") {} }
+    }
     var palette = AvPalette()
     @ObservedObject var dl: AvDownloadManager
     @Environment(\.dismiss) private var dismiss
@@ -7542,6 +7668,7 @@ private struct AvNewTransfer: View {
         var choice = AvChoice(name: filename, replace: replace, extract: extract)
         choice.wifi = requireWiFi
         choice.export = exportAfter
+        choice.folder = exportAfter || photos ? nil : folder
         sent = true
         if let answer = pending?.answer {
             answer.finish(choice)
@@ -7604,7 +7731,8 @@ private struct AvNewTransfer: View {
                         Text("Avenger Downloads").tag(false)
                         Text("Also choose in Files when done").tag(true)
                     }
-                    if pending?.answer == nil && !dl.wifiOnly {
+                    if !exportAfter { folderControl }
+                        if pending?.answer == nil && !dl.wifiOnly {
                         Toggle("Wi-Fi only for this download", isOn: $requireWiFi)
                     }
                 } else { LabeledContent("Save to", value: "Photos") }

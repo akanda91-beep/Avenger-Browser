@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
 import AVFoundation
-import VLCKitSPM
+import VLCKit
+import MediaPlayer
 import UniformTypeIdentifiers
 
 final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
@@ -21,6 +22,38 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     @Published var seconds: Double = 0
     var duration: Double { Double(totalDurationMs) / 1000 }
     let player = VLCMediaPlayer()
+    weak var surface: AvSurface?
+    @Published var floating = false
+    private var appliedLanguage = false
+    private var commands: [(MPRemoteCommand, Any)] = []
+    private var lastTick = -1
+    private var active = false
+
+    func togglePiP() -> Bool {
+        guard let window = surface?.windowController else { return false }
+        if floating { window.stopPictureInPicture() } else { window.startPictureInPicture() }
+        return true
+    }
+
+    private func remote(_ command: MPRemoteCommand, _ action: @escaping (VLCPlayerController) -> Void) {
+        let token = command.addTarget { [weak self] _ in
+            DispatchQueue.main.async { if let self, self.active { action(self) } }
+            return .success
+        }
+        commands.append((command, token))
+    }
+
+    private func publishPlayback() {
+        guard active else { return }
+        surface?.windowController?.invalidatePlaybackState()
+        guard !commands.isEmpty else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: "Avenger Video",
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: seconds,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? player.rate : 0
+        ]
+    }
     private var isScrubbing = false
     private var totalDurationMs: Int32 = 0
 
@@ -34,6 +67,14 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         try? AVAudioSession.sharedInstance().setActive(true)
         hasError = false
         isBuffering = true
+        active = true
+        player.delegate = self
+        let center = MPRemoteCommandCenter.shared()
+        remote(center.playCommand) { $0.player.play() }
+        remote(center.pauseCommand) { $0.player.pause() }
+        remote(center.togglePlayPauseCommand) { $0.togglePlayPause() }
+        remote(center.skipForwardCommand) { $0.skip(seconds: 15) }
+        remote(center.skipBackwardCommand) { $0.skip(seconds: -15) }
         player.media = VLCMedia(url: url)
         player.play()
     }
@@ -50,9 +91,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
 
     func skip(seconds: Int32) {
         if seconds >= 0 {
-            player.jumpForward(seconds)
+            player.jumpForward(Double(seconds))
         } else {
-            player.jumpBackward(abs(seconds))
+            player.jumpBackward(Double(abs(seconds)))
         }
     }
 
@@ -69,34 +110,46 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
 
     func endScrubbing(at newPosition: Float) {
-        player.position = min(max(newPosition, 0), 1)
+        player.position = Double(min(max(newPosition, 0), 1))
         isScrubbing = false
     }
 
     func selectAudioTrack(_ id: Int32) {
-        player.currentAudioTrackIndex = id
+        let tracks = player.audioTracks
+        guard tracks.indices.contains(Int(id)) else { return }
+        tracks[Int(id)].isSelectedExclusively = true
         selectedAudioID = id
     }
 
     func selectSubtitleTrack(_ id: Int32) {
-        player.currentVideoSubTitleIndex = id
+        let tracks = player.textTracks
+        if id == -1 { tracks.forEach { $0.isSelected = false } }
+        else if tracks.indices.contains(Int(id)) { tracks[Int(id)].isSelectedExclusively = true }
+        else { return }
         selectedSubtitleID = id
     }
 
     func stop() {
+        active = false
+        surface?.windowController?.stopPictureInPicture()
+        for (command, token) in commands { command.removeTarget(token) }
+        commands.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         player.delegate = nil
         player.stop()
         player.drawable = nil
         isPlaying = false
     }
 
-    func mediaPlayerStateChanged(_ aNotification: Notification) {
+    func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
         DispatchQueue.main.async {
-            let state = self.player.state
+            guard self.active else { return }
+            let state = newState
             self.isPlaying = (state == .playing)
-            self.isBuffering = (state == .opening || state == .buffering)
+            self.isBuffering = (state == .opening)
             self.hasError = (state == .error)
-            self.finished = state == .ended
+            self.finished = state == .stopped && self.position > 0.98
+            self.publishPlayback()
             if state == .playing {
                 self.refreshTracks()
             }
@@ -118,30 +171,28 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 self.seconds = Double(curMs) / 1000
                 self.currentTimeText = Self.formatTime(milliseconds: curMs)
             }
-            self.position = self.player.position
+            self.position = Float(self.player.position)
+            if Int(self.seconds) != self.lastTick {
+                self.lastTick = Int(self.seconds)
+                if self.audioTracks.isEmpty && self.lastTick < 8 { self.refreshTracks() }
+                self.publishPlayback()
+            }
         }
     }
 
     private func refreshTracks() {
-        let aNamesAny: Any? = player.audioTrackNames
-        let aIDsAny: Any? = player.audioTrackIndexes
-        let aNames = (aNamesAny as? [Any]) ?? []
-        let aIDs = (aIDsAny as? [Any]) ?? []
-        audioTracks = zip(aIDs, aNames).compactMap { rawID, rawName in
-            guard let num = rawID as? NSNumber else { return nil }
-            return Track(id: num.int32Value, name: String(describing: rawName))
+        let audio = player.audioTracks, subs = player.textTracks
+        audioTracks = audio.enumerated().map { Track(id: Int32($0.offset), name: $0.element.trackName) }
+        subtitleTracks = subs.enumerated().map { Track(id: Int32($0.offset), name: $0.element.trackName) }
+        selectedAudioID = Int32(audio.firstIndex { $0.isSelected } ?? -1)
+        selectedSubtitleID = Int32(subs.firstIndex { $0.isSelected } ?? -1)
+        if !appliedLanguage, !audio.isEmpty {
+            appliedLanguage = true
+            let language = UserDefaults.standard.string(forKey: "cinema.language") ?? ""
+            if !language.isEmpty, let match = audioTracks.first(where: { $0.name.localizedCaseInsensitiveContains(language) }) {
+                selectAudioTrack(match.id)
+            }
         }
-        selectedAudioID = player.currentAudioTrackIndex
-
-        let sNamesAny: Any? = player.videoSubTitlesNames
-        let sIDsAny: Any? = player.videoSubTitlesIndexes
-        let sNames = (sNamesAny as? [Any]) ?? []
-        let sIDs = (sIDsAny as? [Any]) ?? []
-        subtitleTracks = zip(sIDs, sNames).compactMap { rawID, rawName in
-            guard let num = rawID as? NSNumber else { return nil }
-            return Track(id: num.int32Value, name: String(describing: rawName))
-        }
-        selectedSubtitleID = player.currentVideoSubTitleIndex
     }
 
     static func formatTime(milliseconds: Int32) -> String {
@@ -159,7 +210,10 @@ struct VLCVideoSurface: UIViewRepresentable {
     @ObservedObject var controller: VLCPlayerController
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+        let view = AvSurface()
+        view.engine = controller.player
+        controller.surface = view
+        view.changed = { [weak controller] in controller?.floating = $0 }
         view.backgroundColor = .black
         controller.player.drawable = view
         return view
@@ -234,6 +288,10 @@ struct AvCinema: View {
     @State private var delay = 0.0
     @State private var sleepMinutes = 0
     @State private var rate: Float = 1
+    @AppStorage("cinema.rate") private var defaultRate = 1.0
+    @AppStorage("cinema.language") private var language = ""
+    @AppStorage("cinema.autoPiP") private var automatic = false
+    @State private var pipUnavailable = false
     @State private var boost = false
     @State private var fit = "Fit"
     @State private var zoom: CGFloat = 1
@@ -327,7 +385,12 @@ struct AvCinema: View {
             }.clipped().foregroundColor(.white)
         }
         .preferredColorScheme(.dark).interactiveDismissDisabled(locked)
-        .onAppear { model.load(url: url) }
+        .onAppear {
+            rate = Float(defaultRate)
+            model.load(url: url)
+            model.player.rate = rate
+        }
+        .alert("Picture in Picture is unavailable for this video. Try again after playback starts.", isPresented: $pipUnavailable) { Button("OK") {} }
         .task(id: sleepMinutes) {
             guard sleepMinutes > 0 else { return }
             do { try await Task.sleep(nanoseconds: UInt64(sleepMinutes) * 60_000_000_000) } catch { return }
@@ -341,7 +404,8 @@ struct AvCinema: View {
             if let originalBrightness { UIScreen.main.brightness = originalBrightness }
         }
         .onChange(of: phase) { state in
-            if state == .background && !background && model.player.isPlaying { model.player.pause() }
+            if state == .background && automatic && !model.floating && model.player.isPlaying && model.togglePiP() { savePosition(); return }
+            if state == .background && !model.floating && !background && model.player.isPlaying { model.player.pause() }
             if state != .active {
                 savePosition()
                 if boost { model.player.rate = rate; boost = false }
@@ -434,11 +498,9 @@ struct AvCinema: View {
                         Spacer()
                         Button { settings = true } label: { Image(systemName: "captions.bubble") }
                         Spacer()
-                        if let native {
-                            Button { native(model.seconds) } label: { Image(systemName: "pip.enter") }.accessibilityLabel("Switch to iOS player for Picture in Picture")
-                        } else {
-                            Button { settings = true } label: { Image(systemName: "waveform") }
-                        }
+                Button { pipUnavailable = !model.togglePiP() } label: {
+                    Image(systemName: model.floating ? "pip.exit" : "pip.enter")
+                }.accessibilityLabel("Picture in Picture")
                         Spacer()
                         Button { fit = fit == "Fit" ? "Fill" : "Fit"; zoom = 1; reveal() } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -465,6 +527,12 @@ struct AvCinema: View {
                         }
                     }
                     Toggle("Continue audio in background", isOn: $background)
+                Toggle("Automatic Picture in Picture", isOn: $automatic)
+                Picker("Preferred audio", selection: $language) {
+                    Text("File default").tag("")
+                    ForEach(["English","Hindi","Punjabi","Tamil","Telugu","Spanish","French"], id: \.self) { Text($0).tag($0) }
+                }
+                Button("Use current speed for future videos") { defaultRate = Double(rate) }
                 }
                 Picker("Sleep Timer", selection: $sleepMinutes) {
                     Text("Off").tag(0)

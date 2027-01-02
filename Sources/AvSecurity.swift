@@ -178,6 +178,16 @@ struct AvPasswords: View {
     @State private var filling: AvLogin?
     @State private var feedback = ""
     private func fill(_ item: AvLogin) {
+        guard let openedSession = session, let original = page?.url else { return }
+        Task { @MainActor in
+            let auth = LAContext()
+            guard (try? await auth.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Fill login on " + site)) == true,
+                  session === openedSession, phase == .active || phase == .inactive,
+                  page?.url == original, entries.contains(where: { $0.id == item.id && $0.password == item.password }) else { return }
+            verifiedFill(item)
+        }
+    }
+    private func verifiedFill(_ item: AvLogin) {
         guard let page, session != nil, let url = page.url, url.scheme == "https",
               url.host?.lowercased() == site, url.port == nil || url.port == 443,
               page.hasOnlySecureContent, !page.isLoading, matches.contains(where: { $0.id == item.id })
@@ -271,7 +281,7 @@ struct AvPasswords: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in Text("The website will be able to read these credentials. Review the page before signing in.") }
         .sheet(item: $draft) { entry in
-            AvLoginEditor(entry: entry, existing: entries.contains { $0.id == entry.id }, commit: save)
+            AvLoginEditor(entry: entry, existing: entries.contains { $0.id == entry.id }, canFill: !site.isEmpty && page != nil, commit: save)
         }
         .alert("Login already exists. Open the existing account to update it.", isPresented: $duplicateLogin) { Button("OK") {} }
         .alert("Unable to access Keychain. Check your device passcode and try again.", isPresented: $failure) { Button("OK") {} }
@@ -300,7 +310,7 @@ struct AvPasswords: View {
             } catch { if pending === auth { failure = true } }
         }
     }
-    private func save(_ entry: AvLogin, remove: Bool) {
+    private func save(_ entry: AvLogin, remove: Bool, suggest: Bool) {
         guard let session else { return }
         var updated = entries.filter { $0.id != entry.id }
         if !remove {
@@ -310,6 +320,11 @@ struct AvPasswords: View {
         do {
             try AvKeychain.save(updated, session)
             entries = updated; draft = nil
+            if suggest && !remove {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    if self.session === session { filling = entry }
+                }
+            }
         } catch { draft = nil; failure = true }
     }
 }
@@ -318,7 +333,13 @@ private struct AvLoginEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var entry: AvLogin
     let existing: Bool
-    let commit: (AvLogin, Bool) -> Void
+    let canFill: Bool
+    let commit: (AvLogin, Bool, Bool) -> Void
+    private var score: Int {
+        let value = entry.password
+        guard value.count >= 8, Set(value).count > 4 else { return 0 }
+        return min(3, 1 + (value.count >= 12 ? 1 : 0) + (value.count >= 16 && Set(value).count >= 10 ? 1 : 0))
+    }
     @State private var reveal = false
     @State private var confirm = false
     @State private var saving = false
@@ -341,6 +362,11 @@ private struct AvLoginEditor: View {
                 TextField("Username", text: $entry.username)
                 if reveal { TextField("Password", text: $entry.password) }
                 else { SecureField("Password", text: $entry.password) }
+                if !entry.password.isEmpty {
+                    ProgressView(value: Double(score + 1), total: 4) {
+                        Text("Estimated strength · " + ["Weak","Fair","Good","Strong"][score])
+                    }.tint(score < 2 ? .orange : .green)
+                }
                 Button(reveal ? "Hide password" : "Reveal password") {
                     if reveal { reveal = false } else { verify { reveal = true } }
                 }
@@ -358,10 +384,11 @@ private struct AvLoginEditor: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Save") { saving = true }.disabled(entry.site.isEmpty || entry.password.isEmpty) }
             }
              .confirmationDialog(existing ? "Update this login?" : "Save to Avenger Vault?", isPresented: $saving, titleVisibility: .visible) {
-                Button(existing ? "Update password" : "Save password") { commit(entry, false) }
+                Button(existing ? "Update password" : "Save password") { commit(entry, false, false) }
+                if canFill { Button("Save and review fill") { commit(entry, false, true) } }
                 Button("Not now", role: .cancel) {}
             }
-            .confirmationDialog("Delete this login?", isPresented: $confirm) { Button("Delete", role: .destructive) { commit(entry, true) } }
+            .confirmationDialog("Delete this login?", isPresented: $confirm) { Button("Delete", role: .destructive) { commit(entry, true, false) } }
         }
     }
 }
