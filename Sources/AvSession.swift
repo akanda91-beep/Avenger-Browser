@@ -6,6 +6,8 @@ struct AvSession: Codable {
         let address: String
         let title: String
         let offset: Double
+        var pinned: Bool?
+        var group: String?
 
         var url: URL? {
             guard let url = URL(string: address),

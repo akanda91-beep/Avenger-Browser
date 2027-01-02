@@ -100,6 +100,8 @@ struct AvDownloadItem: Identifiable, Codable, Equatable {
     var detectedType: String? = nil
     var replacing: UUID? = nil
     var replaceName: String? = nil
+    var wifiRequired: Bool? = nil
+    var exportAfter: Bool? = nil
     var extractWhenDone: Bool? = nil
     var errorMessage: String?
     var targetCompressHeight: Int?
@@ -772,7 +774,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
     private func drainQueue() {
         guard !reconciling, pathReady, isOnline, !wifiOnly || onWiFi else { return }
         let running = items.filter { $0.managed && [.downloading, .merging, .converting].contains($0.status) }.count
-        let queue = items.reversed().filter { $0.status == .queued && videoTasks[$0.id] == nil }
+        let queue = items.reversed().filter { $0.status == .queued && videoTasks[$0.id] == nil && ($0.wifiRequired != true || onWiFi) }
         for item in queue.prefix(max(0, limit - running)) { launch(item.id) }
     }
     func prioritize(_ id: UUID) {
@@ -1049,8 +1051,8 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 s.cellular = p.usesInterfaceType(.cellular)
                 s.onWiFi = p.usesInterfaceType(.wifi)
                 let wasOff = !s.isOnline; s.isOnline = on
-                if s.wifiOnly && !s.onWiFi {
-                    for item in s.items where item.managed && item.status == .downloading {
+            if !s.onWiFi {
+                for item in s.items where item.managed && item.status == .downloading && (s.wifiOnly || item.wifiRequired == true) {
                         s.pause(item.id)
                         s.resume(item.id)
                     }
@@ -1100,7 +1102,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         videoTasks[id] = Task { [weak self] in
             guard let self = self else { return }
             defer { try? FileManager.default.removeItem(at: dst) }
-            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false, onlyWiFi: item.wifiRequired == true)
             let dyn = AvDynamicDownloader(
                 request: req, destinationURL: dst, partDir: self.partDir, id: id, maxConnections: self.connectionBudget, validateMedia: false,
                 onProgress: { [weak self] w, e, spd, workers in
@@ -1205,7 +1207,8 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
                 let session = URLSession(configuration: .ephemeral)
                 defer { session.invalidateAndCancel() }
                 do {
-                    let request = await self.buildReq(url, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
+            var request = await self.buildReq(url, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
+            if item.wifiRequired == true { request.allowsCellularAccess = false }
                     try Task.checkCancellation()
                     let (file, response) = try await session.download(for: request)
                     defer { try? FileManager.default.removeItem(at: file) }
@@ -1230,7 +1233,7 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         guard let u = URL(string: item.sourceURL) else { return }
         videoTasks[id] = Task { @MainActor in
             defer { self.videoTasks[id] = nil }
-            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false)
+            let req = await self.buildReq(u, ref: item.refererURL, prof: AvBypass.all(self.primaryUA)[0], store: store, isVideo: false, onlyWiFi: item.wifiRequired == true)
             await MainActor.run {
                 guard !Task.isCancelled, self.items.contains(where: { $0.id == id && $0.status == .downloading }) else { return }
                 let t = self.bgSession.downloadTask(with: req)
@@ -1617,10 +1620,10 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         items[i].status = .downloading; items[i].errorMessage = nil; items[i].statusNote = item.downloadedBytes > 0 ? "Resuming..." : "Connecting..."
         if item.engine == .video {
             guard videoTasks[id] == nil else { return }
-            launchVideo(id)
+            AvNetworkScope.$restrictCellular.withValue(item.wifiRequired == true) { launchVideo(id) }
         } else if item.engine == .background {
             if AvDynamicDownloader.hasLedger(in: partDir, id: id) { launchGenericFast(item) }
-            else if privateStores[id] == nil, !wifiOnly, let rd = try? Data(contentsOf: resumeURL(id)) { launchBG(item, resumeData: rd) }
+            else if privateStores[id] == nil, !wifiOnly, item.wifiRequired != true, let rd = try? Data(contentsOf: resumeURL(id)) { launchBG(item, resumeData: rd) }
             else { launchGenericFast(item) }
         } else if item.engine == .wkDownload {
             let store = sourceStore(id)
@@ -1913,10 +1916,10 @@ final class AvDownloadManager: NSObject, ObservableObject, URLSessionDownloadDel
         }
         throw last
     }
-    private func buildReq(_ u: URL, ref: String, prof: AvBypass, store: WKWebsiteDataStore, isVideo: Bool = true) async -> URLRequest {
+    private func buildReq(_ u: URL, ref: String, prof: AvBypass, store: WKWebsiteDataStore, isVideo: Bool = true, onlyWiFi: Bool = false) async -> URLRequest {
         var r = URLRequest(url: u)
         r.httpShouldHandleCookies = false
-        r.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "transfer.wifi")
+        r.allowsCellularAccess = !onlyWiFi && !AvNetworkScope.restrictCellular && !UserDefaults.standard.bool(forKey: "transfer.wifi")
         r.setValue(prof.ua, forHTTPHeaderField: "User-Agent"); r.setValue("*/*", forHTTPHeaderField: "Accept"); r.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         switch prof.ref {
         case .full: if !ref.isEmpty { r.setValue(ref, forHTTPHeaderField: "Referer") }
@@ -2002,12 +2005,16 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     }
 
     private var privateData: WKWebsiteDataStore?
+    var pinned = false
+    var group = ""
     var page: AvSession.Page {
         let y = resumeOffset ?? resident?.scrollView.contentOffset.y ?? 0
-        let entry = AvSession.Page(address: urlString, title: String(title.prefix(256)),
+        var entry = AvSession.Page(address: urlString, title: String(title.prefix(256)),
                                    offset: y.isFinite ? Double(max(0, y)) : 0)
+        entry.pinned = pinned
+        entry.group = group
         guard !isStartPage, safeMethod, entry.url != nil else {
-            return .init(address: "", title: "", offset: 0)
+            return .init(address: "", title: "", offset: 0, pinned: pinned, group: group)
         }
         return entry
     }
@@ -2063,11 +2070,24 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func reloadIfResident() { resident?.reload() }
     var onPopup: ((URLRequest, Bool) -> Void)?
     var siteConfig: ((String) -> (Bool, Bool))?
+    var permissionRule: ((String) -> AvSiteRule)?
+    private var locationHost = ""
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        let rules = [permissionRule?(origin.host.lowercased()), permissionRule?(hostKey)]
+        for rule in rules {
+            if (type != .microphone && rule?.camera == false) || (type != .camera && rule?.microphone == false) {
+                decisionHandler(.deny); return
+            }
+        }
+        decisionHandler(.prompt)
+    }
     var opener: UUID?
     var pageID = UUID()
     var hostKey: String { (resident?.url ?? URL(string: urlString))?.host?.lowercased() ?? "" }
 
     func configureSite(_ host: String) {
+        let restricted = permissionRule?(host)?.location == false ? host : ""
+        if restricted != locationHost { locationHost = restricted; configureScripts() }
         guard let (ads, mobile) = siteConfig?(host),
               ads != isAdBlock || mobile != isMobile else { return }
         isAdBlock = ads
@@ -2107,6 +2127,7 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     private func createWebView() -> WKWebView {
         let mobile = isMobile
         let cfg = WKWebViewConfiguration()
+        cfg.preferences.isFraudulentWebsiteWarningEnabled = !UserDefaults.standard.bool(forKey: "av.noFraudWarnings")
         cfg.allowsInlineMediaPlayback = true; cfg.allowsPictureInPictureMediaPlayback = true; cfg.allowsAirPlayForMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.preferences.isElementFullscreenEnabled = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -2147,6 +2168,11 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
     func configureScripts() {
         guard let webView = resident else { return }
         let ucc = webView.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeAllContentRuleLists()
+        let blocked: [String] = locationHost.isEmpty ? [] : [locationHost]
+        if let data = try? JSONEncoder().encode(blocked), let hosts = String(data: data, encoding: .utf8) {
+            let script = "if(" + hosts + ".includes(location.hostname.toLowerCase())){try{Object.defineProperty(navigator,'geolocation',{value:undefined,configurable:false})}catch{}}"
+            ucc.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = false; webView.configuration.preferences.isElementFullscreenEnabled = true
         let edits = "window.avEdited = false; document.addEventListener('input', () => { window.avEdited = true }, true)"
         ucc.addUserScript(WKUserScript(source: edits, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
@@ -2371,6 +2397,23 @@ final class AvTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegat
                     onPopup?(nav.request, nav.navigationType == .linkActivated)
                     return
                 }
+                if nav.navigationType == .linkActivated, nav.request.httpMethod == "GET",
+                   UserDefaults.standard.bool(forKey: "av.cleanLinks"),
+                   var parts = URLComponents(url: u, resolvingAgainstBaseURL: false), let query = parts.percentEncodedQuery,
+                   !["signature","sig=","token","policy=","auth="].contains(where: { query.lowercased().contains($0) }) {
+                    let kept = query.components(separatedBy: "&").filter { pair in
+                        let key = String(pair.prefix { $0 != "=" }).lowercased()
+                        return !key.hasPrefix("utm_") && !["fbclid","gclid","msclkid"].contains(key)
+                    }
+                    parts.percentEncodedQuery = kept.isEmpty ? nil : kept.joined(separator: "&")
+                    if let cleanURL = parts.url, cleanURL != u {
+                        var request = nav.request
+                        request.url = cleanURL
+                        decisionHandler(.cancel, preferences)
+                        wv.load(request)
+                        return
+                    }
+                }
                 configureSite(h)
                 preferences.preferredContentMode = isMobile ? .mobile : .desktop
             }
@@ -2550,6 +2593,7 @@ final class AvBrowserStore: ObservableObject {
         let item = value == AvSiteRule() ? nil : value
         if isPrivate { temporary[host] = item } else { rules[host] = item }
         refreshSites()
+        for tab in currentTabs where tab.resident != nil { tab.configureScripts() }
     }
 
     func refreshSites() {
@@ -2644,6 +2688,8 @@ final class AvBrowserStore: ObservableObject {
             normalTabs = archive.pages.map { entry in
                 let tab = AvTab(isPrivate: false, dark: d, mobile: archive.mobile, adBlock: ad, downloadPDFs: pdf, dl: dl)
                 tab.restore(entry)
+                tab.pinned = entry.pinned ?? false
+                tab.group = entry.group ?? ""
                 return tab
             }
             activeNormalID = normalTabs[archive.selected].id
@@ -2651,6 +2697,10 @@ final class AvBrowserStore: ObservableObject {
         allTabs.forEach { wire($0) }
         bind()
         let center = NotificationCenter.default
+        Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in
+                if UIApplication.shared.applicationState == .active { self?.trim(urgent: false) }
+            }.store(in: &lifecycle)
         center.publisher(for: UIApplication.willResignActiveNotification)
             .sink { [weak self] _ in self?.saveSession() }.store(in: &lifecycle)
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -2686,6 +2736,24 @@ final class AvBrowserStore: ObservableObject {
         if isPrivate { privateTabs = tabs } else { normalTabs = tabs; scheduleSave() }
     }
 
+    func organize(_ selected: Set<UUID>, group: String? = nil, pin: Bool? = nil) {
+        for t in currentTabs where selected.contains(t.id) {
+            if let group { t.group = String(group.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48)) }
+            if let pin { t.pinned = pin }
+        }
+        objectWillChange.send()
+        scheduleSave()
+    }
+    func reorder(_ source: String?, to target: AvTab) -> Bool {
+        var list = currentTabs
+        guard let from = list.firstIndex(where: { $0.id.uuidString == source }),
+              let to = list.firstIndex(where: { $0 === target }), from != to,
+              list[from].pinned == target.pinned else { return false }
+        let tab = list.remove(at: from)
+        list.insert(tab, at: to)
+        if isPrivate { privateTabs = list } else { normalTabs = list; scheduleSave() }
+        return true
+    }
     private func trim(urgent: Bool) {
         let current = activeTab
         let ordered = allTabs.sorted { $0.lastUsed > $1.lastUsed }
@@ -2696,8 +2764,15 @@ final class AvBrowserStore: ObservableObject {
         guard suspendTabs else { return }
         let inactive = ordered.filter { $0 !== current && !$0.isStartPage && $0.resident != nil && (urgent || !$0.isPrivate) }
         let budget = UserDefaults.standard.object(forKey: "av.keepTabs") as? Int ?? 3
-        let keep = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(budget, 1) : budget
-        for tab in inactive.dropFirst(urgent ? 0 : max(0, keep)) where dl.canRelease(tab.resident) {
+        let prefs = UserDefaults.standard
+        let power = prefs.string(forKey: "av.energy") ?? "Auto"
+        let saving = power == "On" || (power == "Auto" && ProcessInfo.processInfo.isLowPowerModeEnabled)
+        let automatic = prefs.object(forKey: "av.autoBudget") as? Bool ?? true
+        let capacity = max(1, min(6, Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824) - 2))
+        let keep = saving ? 1 : (automatic ? capacity : budget)
+        let minutes = prefs.object(forKey: "av.idle") as? Int ?? 5
+        for (rank, tab) in inactive.enumerated() where dl.canRelease(tab.resident) {
+            if !urgent && (tab.pinned || (rank < keep && (minutes == 0 || Date().timeIntervalSince(tab.lastUsed) < Double(minutes * 60)))) { continue }
             tab.suspendIfIdle { [weak self, weak tab] in
                 guard let self, let tab else { return false }
                 return self.suspendTabs && self.activeTab !== tab && self.dl.canRelease(tab.resident)
@@ -2729,6 +2804,7 @@ final class AvBrowserStore: ObservableObject {
     private func wire(_ t: AvTab) {
         if !t.isPrivate { t.sessionChanged = { [weak self] in self?.scheduleSave() } }
         if !t.isPrivate { t.onHistory = { [weak self] ti, u in DispatchQueue.main.async { self?.recordHistory(ti, u) } } }
+        t.permissionRule = { [weak self, weak t] host in self?.rule(host, t?.isPrivate ?? true) ?? AvSiteRule() }
         t.onOpenPicker = { [weak self] in DispatchQueue.main.async { self?.showVideoPicker = true } }
         t.siteConfig = { [weak self, weak t] host in
             guard let self, let t else { return (true, false) }
@@ -2738,6 +2814,7 @@ final class AvBrowserStore: ObservableObject {
         t.onBlockedAd = { [weak self, weak t] in
             guard let self, let t else { return }
             self.blockedAds += 1
+            if !t.isPrivate { AvWeek.add() }
             self.counts[self.countKey(t), default: AvCounts()].ads += 1
         }
         t.onPopup = { [weak self, weak t] request, direct in
@@ -2963,6 +3040,8 @@ private struct AvAVPlayerSheet: UIViewControllerRepresentable {
 }
 
 private struct AvPlayerRouterSheet: View {
+    @State private var order: [URL]?
+    private var queue: [URL] { order ?? playlist }
     let url: URL
     let playlist: [URL]
     @State private var selected: URL?
@@ -2978,10 +3057,10 @@ private struct AvPlayerRouterSheet: View {
             }
         } else {
             AvCinema(url: file, native: (AvFile.needsVLC(file) || !AvFile.vidExts.contains(file.pathExtension.lowercased())) ? nil : { seconds in nativeTime = seconds }, next: {
-                if let index = playlist.firstIndex(of: file), playlist.indices.contains(index + 1) {
-                    selected = playlist[index + 1]
+                if let index = queue.firstIndex(of: file), queue.indices.contains(index + 1) {
+                    selected = queue[index + 1]
                 } else { dismiss() }
-            }).id(file)
+            }, queue: queue, reorder: { order = $0 }, choose: { selected = $0 }).id(file)
         }
     }
 }
@@ -3006,10 +3085,31 @@ enum AvPopupMode: String, CaseIterable, Codable {
     case ask = "Ask Every Time", allow = "Allow in New Tab", block = "Block All"
 }
 
+private enum AvWeek {
+    static let key = "av.weekly.ads"
+    static var days: [String: Int] {
+        let now = Calendar.current.startOfDay(for: Date())
+        let start = Calendar.current.date(byAdding: .day, value: -6, to: now) ?? now
+        return (UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]).filter {
+            (Double($0.key) ?? 0) >= start.timeIntervalSince1970
+        }
+    }
+    static var count: Int { days.values.reduce(0,+) }
+    static func reset() { UserDefaults.standard.removeObject(forKey: key) }
+    static func add() {
+        var values = days
+        values[String(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970), default: 0] += 1
+        UserDefaults.standard.set(values, forKey: key)
+    }
+}
+
 struct AvSiteRule: Codable, Equatable {
     var popup: AvPopupMode?
     var ads: Bool?
     var desktop: Bool?
+    var camera: Bool?
+    var microphone: Bool?
+    var location: Bool?
 
     static func read() -> [String: AvSiteRule] {
         guard let data = UserDefaults.standard.data(forKey: "av.site.rules") else { return [:] }
@@ -3103,6 +3203,13 @@ private struct AvSiteControls: View {
     @ObservedObject var vm: AvBrowserStore
     let host: String
     private var value: AvSiteRule { vm.rule(host, vm.isPrivate) }
+    private func denied(_ key: WritableKeyPath<AvSiteRule,Bool?>) -> Binding<Bool> {
+        Binding(get: { value[keyPath: key] == false }, set: { block in
+            var updated = value
+            updated[keyPath: key] = block ? false : nil
+            vm.setRule(host,updated)
+        })
+    }
     private func field<T>(_ key: WritableKeyPath<AvSiteRule, T?>, _ fallback: T) -> Binding<T> {
         Binding(get: { value[keyPath: key] ?? fallback }, set: { newValue in
             var updated = value
@@ -3134,6 +3241,12 @@ private struct AvSiteControls: View {
             Divider()
             Toggle("Block Ads", isOn: field(\.ads, vm.adBlocker))
             Toggle("Desktop Site", isOn: field(\.desktop, !vm.isMobileMode))
+            DisclosureGroup("Permissions") {
+                Toggle("Block Camera", isOn: denied(\.camera))
+                Toggle("Block Microphone", isOn: denied(\.microphone))
+                Toggle("Hide Location API", isOn: denied(\.location))
+                Text("Reload to apply changes. iOS controls permission prompts. Location hiding applies to page scripts only.").font(.caption)
+            }
             if value != AvSiteRule() {
                 Button("Reset Website Settings") { vm.setRule(host, AvSiteRule()) }.font(.footnote)
             }
@@ -3163,6 +3276,7 @@ private struct AvPermissionsOverlay: View {
                             .accessibilityLabel("Close website settings")
                     }
                     Divider()
+                Label(vm.activeTab.resident?.hasOnlySecureContent == true && vm.activeTab.resident?.url?.scheme == "https" ? "HTTPS • secure content" : "Secure connection unconfirmed", systemImage: "lock").font(.caption)
                     AvSiteControls(vm: vm, host: host)
                     Text("\(stats.ads) ads blocked · \(stats.popups) pop-ups blocked")
                         .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
@@ -3194,7 +3308,7 @@ private struct AvPrivacySettings: View {
             Section("Protection") {
                 LabeledContent("Ads Blocked", value: String(vm.blockedAds))
                 LabeledContent("Pop-ups Blocked", value: String(vm.blockedPopups))
-                Button("Reset Counters") { vm.counts.removeAll(); vm.blockedAds = 0; vm.blockedPopups = 0 }
+                Button("Reset Counters") { AvWeek.reset(); vm.counts.removeAll(); vm.blockedAds = 0; vm.blockedPopups = 0 }
             }
         }
         .navigationTitle("Browsing Data")
@@ -3219,6 +3333,47 @@ private struct AvPrivacySettings: View {
 }
 
 private struct AvSettingsSheet: View {
+    @AppStorage("av.autoBudget") private var automatic = true
+    @AppStorage("av.idle") private var idle = 5
+    @AppStorage("av.energy") private var energy = "Auto"
+    @AppStorage("av.lessMotion") private var lessMotion = false
+    @AppStorage("av.noFraudWarnings") private var noWarnings = false
+    @State private var resetSection = ""
+    private var profile: String {
+        if vm.adBlocker && !noWarnings {
+            if strict && clean && vm.popupMode == .block { return "Strict" }
+            if !strict && clean && vm.popupMode == .ask { return "Standard" }
+        }
+        return "Custom"
+    }
+    private func protection(_ name: String) {
+        guard name != "Custom" else { return }
+        vm.adBlocker = true
+        noWarnings = false
+        clean = true
+        strict = name == "Strict"
+        vm.popupMode = strict ? .block : .ask
+    }
+    private var advanced: some View {
+        Form {
+            Section("Reset one category") {
+                ForEach(["Performance","Web protection","Playback","Search"], id: \.self) { section in
+                    Button(section, role: .destructive) { resetSection = section }
+                }
+            }
+            Text("Website exceptions, files, logins and saved tabs are kept.").font(.footnote)
+        }.confirmationDialog("Reset \(resetSection)?", isPresented: Binding(get: { !resetSection.isEmpty },set: { if !$0 { resetSection = "" } }), titleVisibility: .visible, presenting: resetSection) { value in
+            Button("Reset", role: .destructive) {
+                switch value {
+                case "Performance": automatic = true; idle = 5; keep = 3; energy = "Auto"; lessMotion = false
+                case "Web protection": protection("Standard")
+                case "Playback": resume = true; next = false
+                case "Search": provider = .google; remoteSuggestions = false
+                default: break
+                }
+            }
+        }
+    }
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var vm: AvBrowserStore
     @State private var search = ""
@@ -3274,7 +3429,7 @@ private struct AvSettingsSheet: View {
     }
 
     private var browser: some View {
-        Section("Personalize") {
+        Section("General") {
             row("Appearance", "paintpalette.fill", .purple, "theme wallpaper homepage dark toolbar") {
                 Form {
                     Button("Customize Homepage & Toolbar") { customize = true }
@@ -3290,14 +3445,25 @@ private struct AvSettingsSheet: View {
                     }
                 }
             }
-            row("Tabs & Sessions", "square.on.square", .cyan, "restore suspend memory low power") {
+            row("Tabs & Sessions", "square.on.square", .cyan, "restore suspend memory low power battery performance timer reduce motion pin group") {
                 Form {
                     Section {
                         Toggle("Restore Normal Tabs on Launch", isOn: $vm.restoreSession)
                         Toggle("Suspend Inactive Tabs", isOn: $vm.suspendTabs)
                         if vm.suspendTabs {
+                        Toggle("Automatic memory budget", isOn: $automatic)
+                        if !automatic {
                             Stepper("Keep \(keep) inactive tabs ready", value: $keep, in: 0...8)
-                            Text("Low Power Mode keeps at most one inactive tab ready on the next cleanup.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Picker("Suspend after", selection: $idle) {
+                            Text("Budget only").tag(0)
+                            ForEach([1,5,10,15,30,60], id: \.self) { Text("\($0) min").tag($0) }
+                        }
+                        Picker("Battery saver", selection: $energy) {
+                            ForEach(["Auto","On","Off"], id: \.self) { Text($0) }
+                        }
+                        Toggle("Reduce Motion", isOn: $lessMotion)
+                        Text("Eligible tabs can reload after the timer or when over budget. Pinned tabs are kept unless memory is low.").font(.caption).foregroundStyle(.secondary)
                         }
                     } footer: { Text("Private tabs are never saved. Suspended pages reload and may lose unsaved changes or navigation history.") }
                 }
@@ -3309,19 +3475,27 @@ private struct AvSettingsSheet: View {
         Section("Privacy & Security") {
             row("App Lock", "lock.fill", .indigo, "face ID passcode touch") { AvLockSettings() }
             row("Passwords", "key.fill", .orange, "vault autofill login generator") { AvPasswords() }
-            row("Web Protection", "shield.fill", .green, "blocker tracking https http clean links ads pop-ups") {
+            row("Web Protection", "shield.fill", .green, "blocker tracking https http clean links ads pop-ups standard strict custom fraud warnings") {
                 Form {
+                    Section {
+                        Label("\(AvWeek.count) ads blocked in 7 days", systemImage: "shield.lefthalf.filled").font(.headline)
+                        Picker("Protection", selection: Binding(get: { profile }, set: protection)) {
+                            ForEach(["Standard","Strict","Custom"], id: \.self) { Text($0) }
+                        }.pickerStyle(.segmented)
+                        Text("Adjust any switch for custom protection. Strict blocks pop-ups and HTTP navigation.").font(.caption)
+                    }
                     Section("Defaults") {
+                        Toggle("Fraud Warnings on New Tabs", isOn: Binding(get: { !noWarnings }, set: { noWarnings = !$0 }))
                         Toggle("Ad Blocker", isOn: $vm.adBlocker)
                         AvPopupPicker(vm: vm)
                     }
                     Section {
                         Toggle("Block HTTP Page Navigation", isOn: $strict)
                         Toggle("Remove Tracking Parameters", isOn: $clean)
-                    } footer: { Text("Cleans common campaign tags from addresses you enter. Turn off if a link stops working. HTTP blocking applies to top-level pages.") }
+                    } footer: { Text("Cleans common campaign tags from typed addresses and ordinary links. Turn off if a link stops working. HTTP blocking applies to top-level pages.") }
                 }
             }
-            row("Website Permissions", "hand.raised.fill", .green, "pop-ups ads sites") {
+            row("Website Permissions", "hand.raised.fill", .green, "pop-ups ads sites camera microphone location") {
                 List {
                     Section {
                         let hosts = (vm.isPrivate ? vm.temporary : vm.rules).keys.sorted()
@@ -3343,7 +3517,7 @@ private struct AvSettingsSheet: View {
 
     private var media: some View {
         Section("Files & Media") {
-            row("Storage", "internaldrive.fill", .teal, "large files space size cleanup") { AvStoragePanel(dl: vm.dl) }
+            row("Storage", "internaldrive.fill", .teal, "large files space size cleanup") { AvFilesGate { AvStoragePanel(dl: vm.dl, vm: vm) } }
             row("Downloads", "arrow.down.to.line", .blue, "PDF wifi queue simultaneous") {
                 Form {
                     Toggle("Download PDFs Instead of Viewing", isOn: $vm.downloadPDFs)
@@ -3390,7 +3564,11 @@ private struct AvSettingsSheet: View {
                 browser
                 privacy
                 media
+                if !search.isEmpty && !["appearance theme wallpaper homepage dark toolbar","browsing mobile desktop search engine google suggestions","tabs sessions restore suspend memory low power battery performance timer reduce motion pin group","app lock face id passcode touch","passwords vault autofill login generator","web protection blocker tracking https http clean links ads pop-ups standard strict custom fraud warnings","website permissions pop-ups ads sites camera microphone location","clear browsing data history cookies cache counters","storage large files space size cleanup","downloads pdf wifi queue simultaneous","video player resume next autoplay","advanced reset preferences performance web protection playback search","about avenger version build vlc"].contains(where: { matches($0) }) {
+                    Label("No settings found", systemImage: "magnifyingglass").foregroundStyle(.secondary)
+                }
                 Section {
+                    row("Advanced", "slider.horizontal.3", .gray, "reset preferences performance web protection playback search") { advanced }
                     row("Reset Preferences", "arrow.counterclockwise", .orange, "defaults") {
                         Form {
                             Button("Reset Search and Playback", role: .destructive) { reset = true }
@@ -3430,32 +3608,127 @@ private struct AvQueueOptions: View {
 
 private struct AvStoragePanel: View {
     @ObservedObject var dl: AvDownloadManager
+    @ObservedObject var vm: AvBrowserStore
     @State private var pending: AvDownloadItem?
+    @State private var sizes = [UUID:Int64]()
+    @State private var duplicate = Set<UUID>()
+    @State private var cache = 0
+    @State private var cookies = 0
+    @State private var scanning = false
+    @State private var stale: [URL] = []
+    @State private var clear = false
+    @State private var notice = ""
+    private func size(_ file: AvDownloadItem) -> Int64 { max(0,sizes[file.id] ?? file.totalBytes) }
     private var files: [AvDownloadItem] {
-        dl.items.filter { $0.status == .completed }.sorted { $0.totalBytes > $1.totalBytes }
+        dl.items.filter { $0.status == .completed }.sorted { size($0) > size($1) }
+    }
+    private func bytes(_ category: AvCategory) -> Int64 {
+        files.filter { category == .all || $0.category == category }.reduce(Int64(0)) { $0 + size($1) }
+    }
+    private func scan() {
+        guard !scanning else { return }
+        scanning = true
+        let paths = files.map { ($0.id, dl.fileURL(for: $0)) }
+        let scratch = dl.partDir
+        let store = WKWebsiteDataStore.default()
+        store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeDiskCache,WKWebsiteDataTypeMemoryCache]) { cache = $0.count }
+        store.httpCookieStore.getAllCookies { cookies = $0.count }
+        Task { @MainActor in
+            let report = await Task.detached(priority: .utility) { () -> ([UUID:Int64],Set<UUID>,[URL]) in
+                var measured = [UUID:Int64]()
+                var candidates = [Int64:[URL]]()
+                var matching = Set<UUID>()
+                let fm = FileManager.default
+                for (id,url) in paths {
+                    guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]),
+                          values.isRegularFile == true, values.isSymbolicLink != true, let n = values.fileSize else { measured[id] = 0; continue }
+                    let bytes = Int64(n)
+                    measured[id] = bytes
+                    if candidates[bytes,default:[]].contains(where: { $0 != url && fm.contentsEqual(atPath: $0.path, andPath: url.path) }) {
+                        matching.insert(id)
+                    } else { candidates[bytes,default:[]].append(url) }
+                }
+                let old = ((try? fm.contentsOfDirectory(at: scratch, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []).filter { url in
+                    guard url.pathExtension == "tmp", let v = try? url.resourceValues(forKeys: [.contentModificationDateKey,.isRegularFileKey,.isSymbolicLinkKey]),
+                          v.isRegularFile == true, v.isSymbolicLink != true, let date = v.contentModificationDate else { return false }
+                    return date.timeIntervalSinceNow < -604800
+                }
+                return (measured,matching,old)
+            }.value
+            sizes = report.0; duplicate = report.1; stale = report.2; scanning = false
+        }
+    }
+    private func row(_ file: AvDownloadItem) -> some View {
+        VStack(alignment: .leading) {
+            Text(file.localFileName).lineLimit(3)
+            Text(avFmtBytes(size(file))).foregroundStyle(.secondary)
+        }.swipeActions { Button("Delete", role: .destructive) { pending = file } }
+    }
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(dl.freeBytes >= 0 ? avFmtBytes(dl.freeBytes) + " free" : "On My iPhone").font(.title.bold())
+            Text("Avenger downloads · \(avFmtBytes(bytes(.all)))").font(.caption)
+            let total = max(1,bytes(.all))
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    ForEach(AvCategory.allCases.filter { $0 != .all }) { category in
+                        Rectangle().fill(color(category)).frame(width: geo.size.width * CGFloat(bytes(category)) / CGFloat(total))
+                    }
+                }
+            }.frame(height: 14).background(.secondary.opacity(0.15)).clipShape(Capsule())
+        }.padding(.vertical,8)
+    }
+    private func color(_ category: AvCategory) -> Color {
+        switch category { case .video: return .indigo; case .image: return .teal; case .document: return .orange; default: return .pink }
     }
     var body: some View {
         List {
-            Section("Completed downloads · recorded sizes") {
-                ForEach(AvCategory.allCases) { category in
-                    let bytes = files.filter { category == .all || $0.category == category }.reduce(Int64(0)) { $0 + max(0, $1.totalBytes) }
-                    LabeledContent(category.rawValue, value: avFmtBytes(bytes))
-                }
-            }
-            Section("Largest files") {
-                if files.isEmpty { Text("No completed downloads") }
-                ForEach(Array(files.prefix(20))) { file in
-                    VStack(alignment: .leading) {
-                        Text(file.localFileName).lineLimit(2)
-                        Text(avFmtBytes(file.totalBytes)).foregroundStyle(.secondary)
-                    }.swipeActions {
-                        Button("Delete", role: .destructive) { pending = file }
+            summary
+            Section("Avenger files") {
+                ForEach(AvCategory.allCases.filter { $0 != .all }) { category in
+                    HStack {
+                        Label(category.rawValue, systemImage: category.icon).foregroundColor(color(category))
+                        Spacer()
+                        Text(avFmtBytes(bytes(category)))
                     }
                 }
+                if scanning { ProgressView("Checking sizes and duplicates") }
+                else { Button("Refresh storage", action: scan) }
             }
-        }.confirmationDialog("Delete downloaded file?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible, presenting: pending) { file in
+            Section("Browser data") {
+                LabeledContent("Sites with cached data", value: String(cache))
+                LabeledContent("Cookies", value: String(cookies))
+                LabeledContent("History", value: String(vm.history.count))
+                NavigationLink("Review and clear data") { AvPrivacySettings(vm: vm) }
+                Button("Clean old temporary files (\(stale.count))", role: .destructive) { clear = true }.disabled(stale.isEmpty || dl.activeCount > 0)
+                if !notice.isEmpty { Text(notice) }
+            }
+            Section("Duplicate copies") {
+                if duplicate.isEmpty && !scanning { Text("No duplicate copies found") }
+                ForEach(files.filter { duplicate.contains($0.id) }) { file in row(file) }
+            }
+            Section("Largest downloads") {
+                if files.isEmpty { Text("No completed downloads") }
+                ForEach(files.prefix(20)) { file in row(file) }
+            }
+        }.onAppear(perform: scan)
+        .confirmationDialog("Remove temporary files older than a week?", isPresented: $clear, titleVisibility: .visible) {
+            Button("Clean up", role: .destructive) {
+                guard dl.activeCount == 0 else { return }
+                var count = 0
+                for url in stale where url.deletingLastPathComponent().standardizedFileURL.path == dl.partDir.standardizedFileURL.path && url.pathExtension == "tmp" {
+                    if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                       modified.timeIntervalSinceNow < -604800 {
+                        do { try FileManager.default.removeItem(at: url); count += 1 } catch { continue }
+                    }
+                }
+                notice = "\(count) temporary files removed"
+                scan()
+            }
+        }
+        .confirmationDialog("Delete downloaded file?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible, presenting: pending) { file in
             Button("Delete", role: .destructive) {
-                if dl.items.contains(file) { dl.delete(file) }
+                if dl.items.contains(file) { dl.delete(file); scan() }
             }
         } message: { file in Text(file.localFileName) }
     }
@@ -3597,6 +3870,8 @@ private struct AvDownloadsSheet: View {
     @State private var removing: [AvDownloadItem] = []
     @State private var selectedFiles = Set<UUID>()
     @State private var selectingFiles = false
+    @State private var selectedURLs: [URL] = []
+    @State private var sharingBatch = false
 
     private var shown: [AvDownloadItem] {
         let result = dl.items.filter { item in
@@ -3658,6 +3933,13 @@ private struct AvDownloadsSheet: View {
                 if !dl.isOnline { Label("Offline · waiting for network", systemImage: "wifi.slash") }
                 if selectingFiles {
                     let batch = shown.filter { selectedFiles.contains($0.id) }
+                    Button("Select All Matching") { selectedFiles = Set(shown.map(\.id)) }
+                    Button("Pause Selected") { for item in batch where item.managed && [.queued,.downloading].contains(item.status) { dl.pause(item.id) } }
+                    Button("Resume Selected") { for item in batch where [.paused,.failed].contains(item.status) { dl.resume(item.id) } }
+                    Button("Share Completed") {
+                        let urls = batch.filter { $0.status == .completed }.map { dl.fileURL(for: $0) }
+                        if !urls.isEmpty { selectedURLs = urls; sharingBatch = true }
+                    }
                     Button("Delete Selected (\(batch.count))", role: .destructive) { removing = batch }.disabled(batch.isEmpty)
                     Button("End Selection") { selectedFiles.removeAll(); selectingFiles = false }
                 }
@@ -3669,12 +3951,17 @@ private struct AvDownloadsSheet: View {
                         } label: {
                             Label(item.localFileName.isEmpty ? item.title : item.localFileName, systemImage: selectedFiles.contains(item.id) ? "checkmark.circle.fill" : "circle")
                         }
-                    } else { itemRow(item).swipeActions {
+                    } else { itemRow(item)
+                        .padding(.vertical, 6)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(RoundedRectangle(cornerRadius: 18).fill(Color(uiColor: .secondarySystemGroupedBackground)).padding(.vertical, 3))
+                        .swipeActions {
                         Button(role: .destructive) { removing = [item] } label: { Label("Delete", systemImage: "trash") } }
                     }
                 }
             }
             .navigationTitle("Downloads").searchable(text: $query, prompt: "Search downloads")
+            .sheet(isPresented: $sharingBatch) { AvShareSheet(items: selectedURLs.map { $0 as Any }) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -3707,7 +3994,8 @@ private struct AvDownloadsSheet: View {
                     AvVideoThumb(url: dl.fileURL(for: item))
                 } else { Image(systemName: item.category.icon).font(.title3).foregroundColor(.teal).frame(width: 28) }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title).font(.headline).lineLimit(2)
+                    Text(item.title).font(.headline).lineLimit(3).truncationMode(.middle)
+                    if item.totalBytes > 0 { Text(avFmtBytes(item.totalBytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                     Text("\(item.qualityLabel) • \(item.createdAt.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundColor(.secondary)
                 }
                 Spacer(); statusBadge(item)
@@ -3764,7 +4052,7 @@ private struct AvDownloadsSheet: View {
                         }
                         Button { expItem = AvExportURL(url: url) } label: { Label("Files", systemImage: "folder.badge.plus").font(.caption.bold()) }.buttonStyle(.bordered)
                         Button { shareItem = AvExportURL(url: url) } label: { Label("Share", systemImage: "square.and.arrow.up").font(.caption.bold()) }.buttonStyle(.bordered)
-                        if item.totalBytes > 0 { Text(avFmtBytes(item.totalBytes)).font(.caption).foregroundColor(.secondary).padding(.leading, 4) }
+                        
                     }
                 }
             }
@@ -4051,11 +4339,72 @@ private struct AvTabSwitcher: View {
     @State private var undoInfo: AvClosedTabSnapshot?
     @State private var undoWork: DispatchWorkItem?
 
+    @State private var groupFilter = ""
+    @State private var chosen = Set<UUID>()
+    @State private var grouping = false
+    @State private var groupName = ""
+    @State private var selecting = false
+    @State private var confirmClose = false
+    private var groups: [String] { Set(vm.currentTabs.map(\.group).filter { !$0.isEmpty }).sorted() }
     private var tabs: [AvTab] {
-        q.isEmpty
-            ? vm.currentTabs
-            : vm.currentTabs.filter {
-                $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q)
+        let results = vm.currentTabs.filter {
+            (groupFilter.isEmpty || $0.group == groupFilter) &&
+            (q.isEmpty || $0.title.localizedCaseInsensitiveContains(q) || $0.urlString.localizedCaseInsensitiveContains(q))
+        }
+        return results.filter(\.pinned) + results.filter { !$0.pinned }
+    }
+    private var organization: some View {
+        HStack {
+            Menu {
+                Button("All tabs") { groupFilter = "" }
+                ForEach(groups, id: \.self) { name in Button(name) { groupFilter = name } }
+            } label: { Label(groupFilter.isEmpty ? "All tabs" : groupFilter, systemImage: "folder") }
+            Spacer()
+            if selecting {
+                Menu("Actions (\(chosen.count))") {
+                    Button("Name Group") { groupName = ""; grouping = true }
+                    ForEach(groups, id: \.self) { name in Button(name) { vm.organize(chosen, group: name); chosen.removeAll() } }
+                    Button("Ungroup") { vm.organize(chosen, group: ""); groupFilter = "" }
+                    Button("Pin") { vm.organize(chosen, pin: true) }
+                    Button("Unpin") { vm.organize(chosen, pin: false) }
+                    Button("Close Selected", role: .destructive) { confirmClose = true }
+                }.disabled(chosen.isEmpty)
+            }
+            Button(selecting ? "Done" : "Edit") { chosen.removeAll(); selecting.toggle() }
+        }.font(.subheadline.bold()).foregroundColor(.white).padding(.horizontal, 20)
+        .alert("Tab group", isPresented: $grouping) {
+            TextField("Group name", text: $groupName)
+            Button("Save") { vm.organize(chosen, group: groupName); groupFilter = ""; chosen.removeAll() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Close selected tabs?", isPresented: $confirmClose) {
+            Button("Close Selected", role: .destructive) {
+                let closing = vm.currentTabs.filter { chosen.contains($0.id) }
+                chosen.removeAll(); selecting = false; groupFilter = ""
+                for tab in closing { vm.close(tab) }
+            }
+        }
+        .onChange(of: vm.isPrivate) { _ in chosen.removeAll(); q = ""; groupFilter = ""; selecting = false }
+    }
+    private func organizedCard(_ t: AvTab, size: CGSize?) -> some View {
+        tabCard(t, singleSize: size)
+            .overlay(alignment: .bottomLeading) {
+                if t.pinned || !t.group.isEmpty {
+                    Label(t.group.isEmpty ? "Pinned" : t.group, systemImage: t.pinned ? "pin.fill" : "folder")
+                        .font(.caption.bold()).lineLimit(1).padding(6).background(.thinMaterial, in: Capsule()).padding(6).allowsHitTesting(false)
+                }
+            }
+            .draggable(t.id.uuidString)
+            .dropDestination(for: String.self) { ids, _ in vm.reorder(ids.first, to: t) }
+            .overlay {
+                if selecting {
+                    Button {
+                        if !chosen.insert(t.id).inserted { chosen.remove(t.id) }
+                    } label: {
+                        Image(systemName: chosen.contains(t.id) ? "checkmark.circle.fill" : "circle").font(.largeTitle)
+                            .foregroundColor(.white).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black.opacity(0.36))
+                    }.buttonStyle(.plain)
+                }
             }
     }
 
@@ -4138,11 +4487,13 @@ private struct AvTabSwitcher: View {
                 .opacity(switcherVisible ? 1 : 0)
                 .offset(y: switcherVisible ? 0 : -12)
 
+                organization
+                if tabs.isEmpty { Text("No matching tabs").foregroundColor(.white) }
                 // Tab Area
                 if tabs.count == 1, let singleTab = tabs.first {
                     let cardSz = avSingleCardSize(safeSize: safeSize, fullSize: fullSize)
                     Spacer(minLength: 10)
-                    tabCard(singleTab, singleSize: cardSz)
+                    organizedCard(singleTab, size: cardSz)
                         .frame(width: cardSz.width)
                     Spacer(minLength: 12)
                 } else {
@@ -4155,7 +4506,7 @@ private struct AvTabSwitcher: View {
                                 ],
                                 spacing: 22
                             ) {
-                                ForEach(tabs) { tabCard($0, singleSize: nil) }
+                                ForEach(tabs) { organizedCard($0, size: nil) }
                             }
                             .padding(.top, 18)
                             .padding(.horizontal, 18)
@@ -4240,7 +4591,9 @@ private struct AvTabSwitcher: View {
                     HStack(spacing: 0) {
                         Button {
                             avHaptic(.light)
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { vm.isPrivate = true }
+                            let enter = { AvLock.shared.privateVisible = true; vm.isPrivate = true }
+                            if AvLock.shared.protectPrivate { AvLock.shared.authorize("Open private tabs", then: enter) }
+                            else { enter() }
                         } label: {
                             Text("Private")
                                 .font(.system(size: 15.5, weight: .semibold))
@@ -4257,6 +4610,7 @@ private struct AvTabSwitcher: View {
                         }
                         Button {
                             avHaptic(.light)
+                            AvLock.shared.privateVisible = false
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { vm.isPrivate = false }
                         } label: {
                             Text(normalLabel)
@@ -4356,7 +4710,8 @@ private struct AvTabSwitcher: View {
                 onSelectTab(t)
             }
             .contextMenu {
-                Button { vm.moveToFront(t) } label: { Label("Move to Front", systemImage: "arrow.up.to.line") }
+                Button(t.pinned ? "Unpin" : "Pin") { vm.organize([t.id], pin: !t.pinned) }
+                    Button { vm.moveToFront(t) } label: { Label("Move to Front", systemImage: "arrow.up.to.line") }
                     Button { onDuplicateTab(t) } label: { Label("Duplicate Tab", systemImage: "plus.square.on.square") }
                 if !t.isStartPage && !t.urlString.isEmpty {
                     Button {
@@ -4719,6 +5074,8 @@ private struct AvHomeTitle: View {
 }
 
 private struct AvStartPage: View {
+    @AppStorage("home.order") private var order = AvWidgets.standard
+    @AppStorage("home.hidden") private var hidden = "Frequent|Recently Closed|Reading List"
     var palette = AvPalette()
     @Environment(\.accessibilityReduceTransparency) private var opaqueHome
     private var highlight: Color { vm.isPrivate ? Color(red: 0.84, green: 0.73, blue: 1) : AvDesign.accent(palette.rgb, dark: true) }
@@ -4799,7 +5156,7 @@ private struct AvStartPage: View {
                         case .bookmarks: bookmarksView
                         case .readingList: readingView
                         case .history: historyView
-                        case .downloads: downloadsView
+                        case .downloads: AvFilesGate { downloadsView }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -4856,6 +5213,16 @@ private struct AvStartPage: View {
                             Text(item.title).font(.caption.weight(.medium)).foregroundColor(.white).lineLimit(2).minimumScaleFactor(0.82).multilineTextAlignment(.center).frame(minHeight: 32, alignment: .top)
                         }
                     }
+                        .draggable(item.id.uuidString)
+                        .dropDestination(for: String.self) { ids, _ in
+                            var items = vm.favorites
+                            guard let from = items.firstIndex(where: { $0.id.uuidString == ids.first }),
+                                  let to = items.firstIndex(where: { $0.id == item.id }) else { return false }
+                            let moved = items.remove(at: from)
+                            items.insert(moved, at: to)
+                            vm.favorites = items
+                            return true
+                        }
                     .contextMenu {
                         Button { onOpen(item.url) } label: { Label("Open", systemImage: "safari") }
                         Button {
@@ -4877,19 +5244,54 @@ private struct AvStartPage: View {
                     .overlay(AvDesign.card.strokeBorder(Color.white.opacity(0.17), lineWidth: 0.8))
                     .allowsHitTesting(false)
             }
-            if recent && !vm.isPrivate { recentCards }
-            if downloads && !vm.isPrivate {
-                Button(action: openTransfers) {
-                    HStack {
-                        Label("Downloads", systemImage: "arrow.down.circle")
-                        Spacer()
-                        Text("\(dl.activeCount) active · \(dl.items.count) total").font(.subheadline)
-                        Image(systemName: "chevron.right")
-                    }.padding().background(Color.black.opacity(0.32), in: AvDesign.card)
+            if vm.isPrivate {
+                Label("Private tabs stay out of your history and saved sessions. Downloads stay on your device.", systemImage: "eyeglasses")
+                    .font(.footnote).padding().background(.black.opacity(0.35), in: AvDesign.card)
+            } else {
+                ForEach(AvWidgets.names(order), id: \.self) { name in
+                    if !hidden.components(separatedBy: "|").contains(name) { widget(name) }
                 }
             }
-
         }.foregroundColor(.white)
+    }
+
+    @ViewBuilder private func widget(_ name: String) -> some View {
+        switch name {
+        case "Protection":
+            Button(action: onSettings) {
+                Label("\(AvWeek.count) ads blocked in the last 7 days", systemImage: "checkmark.shield")
+                    .font(.subheadline.bold()).padding(12).background(.black.opacity(0.3), in: Capsule())
+            }
+        case "Continue Browsing": if recent { recentCards }
+        case "Downloads":
+            if downloads {
+                Button(action: openTransfers) {
+                    Label("Downloads · \(dl.activeCount) active", systemImage: "arrow.down.circle")
+                        .padding().background(.black.opacity(0.32), in: AvDesign.card)
+                }
+            }
+        default:
+            let links = widgetLinks(name)
+            if !links.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(name).font(.headline)
+                    ForEach(links.indices, id: \.self) { i in
+                        Button { onOpen(links[i].1) } label: {
+                            Label(links[i].0, systemImage: "arrow.up.right").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }.padding().background(.black.opacity(0.32), in: AvDesign.card)
+            }
+        }
+    }
+    private func widgetLinks(_ name: String) -> [(String, String)] {
+        if name == "Reading List" { return vm.readingList.prefix(4).map { ($0.title, $0.url) } }
+        if name == "Recently Closed" { return vm.recentlyClosed.prefix(4).map { ($0.title, $0.url) } }
+        let sites = Dictionary(grouping: vm.history.prefix(500)) { URL(string: $0.url)?.host ?? "" }
+        return sites.values.sorted { $0.count > $1.count }.prefix(4).compactMap { entries in
+            guard let first = entries.first else { return nil }
+            return (first.title, first.url)
+        }
     }
 
     @ViewBuilder private var recentCards: some View {
@@ -5873,6 +6275,91 @@ private struct AvSuggestionsTray: View {
 // MARK: - Main ContentView
 
 struct ContentView: View {
+    @AppStorage("av.lessMotion") private var lessMotion = false
+    @AppStorage("av.shortcut") private var shortcut = "Automatic"
+    @State private var quick = false
+    @State private var voice = false
+    @State private var reader = false
+    @State private var vault = false
+    @State private var afterQuick: (() -> Void)?
+    private var centerIcon: String {
+        switch shortcut {
+        case "New Tab": return "plus"
+        case "Downloads": return "arrow.down.circle"
+        case "Favorites": return "star"
+        case "Settings": return "gearshape"
+        case "Voice Search": return "mic"
+        default: return vm.activeTab.isStartPage ? "plus" : "square.and.arrow.up"
+        }
+    }
+    private func centerTap() {
+        switch shortcut {
+        case "Downloads": showDownloads = true
+        case "Favorites": vm.activeTab.goHome(); vm.startSection = .favorites
+        case "Settings": showSettings = true
+        case "Voice Search": voice = true
+        case "New Tab": _ = vm.newTab(); vm.startSection = .favorites
+        default:
+            if vm.activeTab.isStartPage { _ = vm.newTab(); vm.startSection = .favorites }
+            else { showShare = true }
+        }
+    }
+    private func leaveQuick(_ action: @escaping () -> Void) { afterQuick = action; quick = false }
+    private func quickItem(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button { leaveQuick(action) } label: {
+            VStack(spacing: 8) {
+                Image(systemName: icon).font(.title2)
+                Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.65)
+            }.frame(maxWidth: .infinity, minHeight: 66).background(.thinMaterial, in: AvDesign.tile)
+        }
+    }
+    private var quickPanel: some View {
+        NavigationStack {
+            List {
+                HStack {
+                    quickItem("Share","square.and.arrow.up") { showShare = true }
+                    quickItem("Save","bookmark") { showAddFav = true }
+                    quickItem("Downloads","arrow.down.circle") { showDownloads = true }
+                    quickItem("Settings","gearshape") { showSettings = true }
+                }.buttonStyle(.plain).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                Section {
+                    Button { leaveQuick { reader = true } } label: { Label("Reader View", systemImage: "book") }
+                    Toggle("Desktop Site", isOn: Binding(get: { !vm.isMobileMode }, set: { vm.isMobileMode = !$0 }))
+                    Menu("Page Zoom") {
+                        ForEach([75,90,100,110,125,150,200], id: \.self) { n in
+                            Button("\(n)%") { vm.activeTab.resident?.pageZoom = CGFloat(n)/100 }
+                        }
+                    }
+                    Button("Find on Page") { leaveQuick { vm.activeTab.resident?.findInteraction?.presentFindNavigator(showingReplace: false) } }
+                    Button("Voice Search") { leaveQuick { voice = true } }
+                    Button("Passwords for This Site") { leaveQuick { vault = true } }
+                }
+                Section("Library") {
+                    Button("Favorites") { leaveQuick { vm.activeTab.goHome(); vm.startSection = .favorites } }
+                    Button("History") { leaveQuick { vm.activeTab.goHome(); vm.startSection = .history } }
+                    Button("Reading List") { leaveQuick { vm.activeTab.goHome(); vm.startSection = .readingList } }
+                    Button("Add to Reading List") { vm.addRead(vm.activeTab.title, vm.activeTab.urlString); quick = false }
+                }
+                Section("Tools") {
+                    Button("Full-Page Screenshot") { leaveQuick { takeFullScreenshot() } }
+                    Button("Download Current File") { leaveQuick { vm.activeTab.downloadCurrentPageFile() } }
+                    Button("Full-Screen Video") { leaveQuick { vm.activeTab.enterFullscreen() } }
+                    Button("Customize") { leaveQuick { customize = true } }
+                    if let url = URL(string: vm.activeTab.urlString) { Button("Open in Safari") { leaveQuick { UIApplication.shared.open(url) } } }
+                }
+            }.navigationTitle(vm.activeTab.displayHost).navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { quick = false } }
+        }.presentationDetents([.medium,.large]).tint(palette.accent)
+    }
+    @ViewBuilder private func travel(_ back: Bool) -> some View {
+        if let page = vm.activeTab.resident {
+            let list = page.backForwardList
+            let targets = back ? Array(list.backList.reversed()) : list.forwardList
+            ForEach(targets.indices, id: \.self) { i in
+                Button(targets[i].title ?? targets[i].url.absoluteString) { page.go(to: targets[i]) }
+            }
+        }
+    }
     @State private var browser: AvBrowserStore?
 
     var body: some View {
@@ -5931,6 +6418,7 @@ private struct AvLoadedBrowser: View {
     @State private var showSettings = false
     @State private var isCapturing = false
     @State private var expFile: AvExportURL?
+    @State private var queuedExport: AvExportURL?
     @State private var playFile: AvExportURL?
     @State private var qlFile: AvExportURL?
     @State private var shotResult: AvScreenshotResult?
@@ -5946,7 +6434,7 @@ private struct AvLoadedBrowser: View {
             .id(vm.activeTab.id)
     }
     private var compactPill: Bool { !vm.activeTab.isStartPage && !focused && (kb.isVisible || vm.activeTab.isScrolledCompact) }
-    private var dlCompleteBinding: Binding<Bool> { Binding(get: { dl.promptSaveItem != nil }, set: { if !$0 { dl.promptSaveItem = nil } }) }
+    private var dlCompleteBinding: Binding<Bool> { Binding(get: { dl.promptSaveItem != nil && (dl.promptSaveItem?.exportAfter != true || AvLock.shared.protectFiles) }, set: { if !$0 { dl.promptSaveItem = nil } }) }
 
     var body: some View {
         GeometryReader { geo in
@@ -6088,17 +6576,31 @@ private struct AvLoadedBrowser: View {
             }
         }
         .sheet(isPresented: $showSettings) { AvSettingsSheet(vm: vm) }
+        .sheet(isPresented: $quick, onDismiss: { let action = afterQuick; afterQuick = nil; action?() }) { quickPanel }
+        .sheet(isPresented: $reader) { if let page = vm.activeTab.resident { AvReaderSheet(page: page) } }
+        .sheet(isPresented: $voice) { AvVoiceSheet { query in if let url = AvSearchProvider.current.url(query) { openURL(url.absoluteString) } } }
+        .sheet(isPresented: $vault) { NavigationStack { AvPasswords(site: vm.activeTab.hostKey).navigationTitle("Passwords") } }
+        .transaction { if lessMotion { $0.disablesAnimations = true; $0.animation = nil } }
         .sheet(isPresented: $showAddFav) { AvAddFavSheet(title: vm.activeTab.isStartPage ? "" : vm.activeTab.title, url: vm.activeTab.isStartPage ? "" : vm.activeTab.urlString) { vm.addFav($0, $1) } }
         .sheet(isPresented: $showShare) { if let u = URL(string: vm.activeTab.urlString) { AvShareSheet(items: [u]) } }
         .sheet(isPresented: $vm.showVideoPicker) { AvVideoPickerSheet(tab: vm.activeTab, dl: dl, onOpenDownloads: { showDownloads = true }) }
-        .sheet(isPresented: $showDownloads) { AvDownloadsSheet(dl: dl, onOpenSource: { openURL($0) }, onToast: { vm.showToast($0) }) }
+        .sheet(isPresented: $showDownloads) { AvFilesGate { AvDownloadsSheet(dl: dl, onOpenSource: { openURL($0) }, onToast: { vm.showToast($0) }) } }
         .sheet(item: $shotResult) { AvScreenshotPreviewSheet(shot: $0) }
         .sheet(item: $expFile) { AvExportPicker(url: $0.url) }
         .fullScreenCover(item: $playFile) { AvPlayerRouterSheet(url: $0.url, playlist: dl.videoPlaylist) }
         .sheet(item: $qlFile) { AvQuickLookSheet(url: $0.url) }
         .sheet(item: $dl.pending) { pending in AvNewTransfer(dl: dl, pending: pending) }
+        .onChange(of: dl.promptSaveItem?.id) { _ in
+            if let item = dl.promptSaveItem, item.exportAfter == true, !AvLock.shared.protectFiles {
+                queuedExport = AvExportURL(url: dl.fileURL(for: item))
+                dl.promptSaveItem = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { expFile = queuedExport; queuedExport = nil }
+            }
+        }
         .alert("Download Complete", isPresented: dlCompleteBinding) {
-            if let item = dl.promptSaveItem {
+            if AvLock.shared.protectFiles {
+                Button("Open Downloads") { dl.promptSaveItem = nil; showDownloads = true }
+            } else if let item = dl.promptSaveItem {
                 let u = dl.fileURL(for: item)
                 if item.detectedType == "zip" {
                     if !dl.extracting { Button("Extract ZIP") { dl.promptSaveItem = nil; dl.extract(item); showDownloads = true } }
@@ -6115,7 +6617,7 @@ private struct AvLoadedBrowser: View {
                 Button("Later", role: .cancel) { dl.promptSaveItem = nil }
             }
         } message: {
-            if let item = dl.promptSaveItem { Text("\"\(item.title)\" finished downloading.") }
+            if let item = dl.promptSaveItem, !AvLock.shared.protectFiles { Text("\"\(item.title)\" finished downloading.") }
         }
     }
 
@@ -6188,6 +6690,9 @@ private struct AvLoadedBrowser: View {
                             }
                         }.lineLimit(1).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                     }
+            if vm.activeTab.isStartPage {
+                Button { voice = true } label: { Image(systemName: "mic.fill").frame(width: 44,height: 44) }.accessibilityLabel("Voice Search")
+            }
                     if !vm.activeTab.isStartPage {
                         Button {
                             if vm.activeTab.isLoading { vm.activeTab.webView.stopLoading() }
@@ -6246,26 +6751,23 @@ private struct AvLoadedBrowser: View {
                     .opacity(vm.activeTab.isStartPage ? 0.32 : 1)
                     .avDockTarget()
             }
-            .disabled(vm.activeTab.isStartPage).accessibilityLabel("Back")
+            .disabled(vm.activeTab.isStartPage).accessibilityLabel("Back").contextMenu { travel(true) }
 
             Button { vm.activeTab.webView.goForward() } label: {
                 Image(systemName: "chevron.right")
                     .opacity(vm.activeTab.canGoForward ? 1 : 0.32)
                     .avDockTarget()
             }
-            .disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward")
+            .disabled(!vm.activeTab.canGoForward).accessibilityLabel("Forward").contextMenu { travel(false) }
 
-            Button {
-                if vm.activeTab.isStartPage { _ = vm.newTab(); vm.startSection = .favorites }
-                else { showShare = true }
-            } label: {
-                Image(systemName: vm.activeTab.isStartPage ? "plus" : "square.and.arrow.up")
+            Button(action: centerTap) {
+                Image(systemName: centerIcon)
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(palette.onBar)
                     .frame(width: 38, height: 36)
                     .background { Circle().fill(palette.onBar.opacity(0.18)).allowsHitTesting(false) }
                     .avDockTarget()
-            }.accessibilityLabel(vm.activeTab.isStartPage ? "New tab" : "Share")
+            }.accessibilityLabel(shortcut == "Automatic" ? (vm.activeTab.isStartPage ? "New tab" : "Share") : shortcut)
 
             Button { openTabSwitcher() } label: {
                 Text(String(vm.currentTabs.count)).font(.caption.bold()).minimumScaleFactor(0.6)
@@ -6273,7 +6775,8 @@ private struct AvLoadedBrowser: View {
                     .overlay { RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.7).allowsHitTesting(false) }
                     .avDockTarget()
             }.accessibilityLabel("Tabs, \(vm.currentTabs.count)")
-            pageMenu.frame(maxWidth: .infinity, minHeight: 44)
+            if vm.activeTab.isStartPage { pageMenu.frame(maxWidth: .infinity, minHeight: 44) }
+            else { Button { quick = true } label: { Image(systemName: "ellipsis").avDockTarget() }.accessibilityLabel("More options") }
         }
         .font(.system(size: 18, weight: .medium)).foregroundColor(ink).tint(ink)
         .frame(height: 44)
@@ -6816,7 +7319,12 @@ final class AvDestinationAnswer {
     deinit { callback?(nil) }
 }
 
+private enum AvNetworkScope {
+    @TaskLocal static var restrictCellular: Bool = false
+}
 struct AvChoice {
+    var wifi = false
+    var export = false
     let name: String
     let replace: UUID?
     let extract: Bool
@@ -6824,10 +7332,14 @@ struct AvChoice {
         item.replacing = replace
         item.replaceName = replace == nil ? nil : name
         item.extractWhenDone = extract
+        item.wifiRequired = wifi
+        item.exportAfter = export
     }
 }
 
 private struct AvNewTransfer: View {
+    @State private var requireWiFi = false
+    @State private var exportAfter = false
     var palette = AvPalette()
     @ObservedObject var dl: AvDownloadManager
     @Environment(\.dismiss) private var dismiss
@@ -6891,7 +7403,9 @@ private struct AvNewTransfer: View {
     }
     private func start(replace: UUID? = nil) {
         guard !sent, let url = target, !filename.isEmpty, !insufficient else { return }
-        let choice = AvChoice(name: filename, replace: replace, extract: extract)
+        var choice = AvChoice(name: filename, replace: replace, extract: extract)
+        choice.wifi = requireWiFi
+        choice.export = exportAfter
         sent = true
         if let answer = pending?.answer {
             answer.finish(choice)
@@ -6936,7 +7450,7 @@ private struct AvNewTransfer: View {
         }
     }
     @ViewBuilder private var details: some View {
-        if !compact || category == .video || photos {
+        if target != nil || manual {
             VStack(spacing: 10) {
                 if let video {
                     if videos.count > 1 {
@@ -6949,7 +7463,15 @@ private struct AvNewTransfer: View {
                     if video.durationSeconds > 0 && video.durationSeconds < 864000 { LabeledContent("Duration", value: avFmtDur(video.durationSeconds)) }
                 }
                 LabeledContent("From", value: host)
-                LabeledContent("Save to", value: photos ? "Photos" : "Avenger Downloads")
+                if !photos {
+                    Picker("Save to", selection: $exportAfter) {
+                        Text("Avenger Downloads").tag(false)
+                        Text("Also choose in Files when done").tag(true)
+                    }
+                    if pending?.answer == nil && !dl.wifiOnly {
+                        Toggle("Wi-Fi only for this download", isOn: $requireWiFi)
+                    }
+                } else { LabeledContent("Save to", value: "Photos") }
                 if dl.freeBytes >= 0 { LabeledContent("Available", value: avFmtBytes(dl.freeBytes)) }
                 if category == .video { Label("VLC player", systemImage: "play.circle.fill").foregroundColor(.teal) }
                 if ext.lowercased() == "zip" { Toggle("Extract after download", isOn: $extract) }
@@ -7001,7 +7523,7 @@ private struct AvNewTransfer: View {
             actions
         }.tint(palette.accent)
         .presentationDragIndicator(.visible)
-        .presentationDetents([.height(compact && thumbnail == nil && !manual ? 330 : category == .video ? 620 : 515), .large])
+        .presentationDetents([.height(compact && thumbnail == nil && !manual ? 500 : category == .video ? 620 : 515), .large])
         .onAppear { if name.isEmpty && !manual { name = original }; preview() }
         .onDisappear { if !sent { pending?.answer?.finish(nil) } }
         .confirmationDialog("This link or filename already exists.", isPresented: $duplicate, titleVisibility: .visible) {

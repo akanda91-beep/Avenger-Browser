@@ -173,6 +173,8 @@ private final class AvPhotoWallpaper: ObservableObject {
 }
 
 struct AvHomeBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("home.night") private var night = "Same"
     @AppStorage("home.blur") private var blurAmount = 0.0
     @AppStorage("home.dim") private var dimAmount = 0.0
     @AppStorage("home.wall") private var wall = "Ridges"
@@ -182,7 +184,9 @@ struct AvHomeBackdrop: View {
     var body: some View {
         GeometryReader { geo in
             Group {
-                switch choice ?? wall {
+                switch choice ?? (scheme == .dark && night != "Same" ? night : wall) {
+                case "Aurora": LinearGradient(colors: [.indigo,.mint,.black], startPoint: .topTrailing, endPoint: .bottomLeading)
+                case "Alpine": Image("Ridges").resizable().scaledToFill().hueRotation(.degrees(155))
                 case "Ocean": LinearGradient(colors: [.cyan, .indigo, .black], startPoint: .topLeading, endPoint: .bottom)
                 case "Dusk": LinearGradient(colors: [.pink, .purple, .black], startPoint: .topTrailing, endPoint: .bottomLeading)
                 case "Black": Color.black
@@ -201,6 +205,10 @@ struct AvHomeBackdrop: View {
 }
 
 struct AvCustomize: View {
+    @AppStorage("home.night") private var night = "Same"
+    @AppStorage("av.shortcut") private var shortcut = "Automatic"
+    @AppStorage("home.order") private var order = AvWidgets.standard
+    @AppStorage("home.hidden") private var hidden = "Frequent|Recently Closed|Reading List"
     @Environment(\.dismiss) private var dismiss
     @AppStorage("home.blur") private var blurAmount = 0.0
     @AppStorage("home.dim") private var dimAmount = 0.0
@@ -246,6 +254,9 @@ struct AvCustomize: View {
         NavigationStack {
             Form {
                 Section("Wallpaper") {
+                    Picker("Dark appearance", selection: $night) {
+                        ForEach(["Same","Ridges","Ocean","Dusk","Black","Aurora","Alpine"], id: \.self) { Text($0) }
+                    }
                     gallery
                     Label("Blur", systemImage: "drop")
                     Slider(value: $blurAmount, in: 0...16).accessibilityLabel("Blur")
@@ -275,7 +286,27 @@ struct AvCustomize: View {
                     Toggle("Downloads", isOn: $downloads)
                     Toggle("Clock", isOn: $clock)
                 }
+                Section("Homepage widgets") {
+                    ForEach(AvWidgets.names(order), id: \.self) { name in
+                        HStack {
+                            if name == "Downloads" { Toggle(name, isOn: $downloads) }
+                            else if name == "Continue Browsing" { Toggle(name, isOn: $recent) }
+                            else {
+                                Toggle(name, isOn: Binding(get: { !hidden.components(separatedBy: "|").contains(name) }, set: { on in
+                                    var list = hidden.components(separatedBy: "|").filter { $0 != name && !$0.isEmpty }
+                                    if !on { list.append(name) }
+                                    hidden = list.joined(separator: "|")
+                                }))
+                            }
+                            Button { move(name, -1) } label: { Image(systemName: "arrow.up") }.accessibilityLabel("Move up")
+                            Button { move(name, 1) } label: { Image(systemName: "arrow.down") }.accessibilityLabel("Move down")
+                        }.buttonStyle(.borderless)
+                    }
+                }
                 Section("Address bar") {
+                    Picker("Middle shortcut", selection: $shortcut) {
+                        ForEach(["Automatic","New Tab","Downloads","Favorites","Settings","Voice Search"], id: \.self) { Text($0) }
+                    }
                     Picker("Position", selection: $top) {
                         Text("Top").tag(true)
                         Text("Bottom").tag(false)
@@ -290,6 +321,13 @@ struct AvCustomize: View {
         }
     }
 
+    private func move(_ name: String, _ step: Int) {
+        var names = AvWidgets.names(order)
+        if let i = names.firstIndex(of: name), names.indices.contains(i + step) {
+            names.swapAt(i, i + step)
+            order = names.joined(separator: "|")
+        }
+    }
     private var gallery: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
@@ -299,7 +337,7 @@ struct AvCustomize: View {
                         if importing { ProgressView() } else { Image(systemName: "plus").font(.title2) }
                     }.frame(width: 62, height: 92)
                 }.accessibilityLabel("Choose wallpaper from Photos")
-                ForEach(["Ridges", "Ocean", "Dusk", "Black"] + (photo.image == nil ? [] : ["Photo"]), id: \.self) { name in
+                ForEach(["Ridges", "Ocean", "Dusk", "Black", "Aurora", "Alpine"] + (photo.image == nil ? [] : ["Photo"]), id: \.self) { name in
                     Button { wall = name } label: {
                         AvHomeBackdrop(choice: name).frame(width: 62, height: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -320,5 +358,14 @@ struct AvCustomize: View {
                 } catch { failed = true }
             }
         }
+    }
+}
+
+enum AvWidgets {
+    static let standard = "Continue Browsing|Protection|Downloads|Reading List|Recently Closed|Frequent"
+    static func names(_ order: String) -> [String] {
+        let values = order.components(separatedBy: "|")
+        let defaults = standard.components(separatedBy: "|")
+        return values.count == defaults.count && Set(values) == Set(defaults) ? values : defaults
     }
 }

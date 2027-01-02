@@ -213,6 +213,11 @@ struct AvCinema: View {
     let url: URL
     let native: ((Double) -> Void)?
     let next: () -> Void
+    var queue: [URL] = []
+    var reorder: (([URL]) -> Void)? = nil
+    private var queueOrder: [URL] { queue }
+    var choose: ((URL) -> Void)? = nil
+    @AppStorage("cinema.background") private var background = false
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = VLCPlayerController()
     @AppStorage("cinema.resume") private var remember = true
@@ -336,6 +341,7 @@ struct AvCinema: View {
             if let originalBrightness { UIScreen.main.brightness = originalBrightness }
         }
         .onChange(of: phase) { state in
+            if state == .background && !background && model.player.isPlaying { model.player.pause() }
             if state != .active {
                 savePosition()
                 if boost { model.player.rate = rate; boost = false }
@@ -350,7 +356,7 @@ struct AvCinema: View {
                 if autoplay { next() } else { locked = false; reveal() }
             }
         }
-        .sheet(isPresented: $settings, onDismiss: { reveal() }) { options }
+        .sheet(isPresented: $settings, onDismiss: { reveal() }) { options.presentationDetents([.medium,.large]).presentationDragIndicator(.visible) }
     }
 
     private func gestures(_ size: CGSize) -> some View {
@@ -428,7 +434,11 @@ struct AvCinema: View {
                         Spacer()
                         Button { settings = true } label: { Image(systemName: "captions.bubble") }
                         Spacer()
-                        Button { settings = true } label: { Image(systemName: "waveform") }
+                        if let native {
+                            Button { native(model.seconds) } label: { Image(systemName: "pip.enter") }.accessibilityLabel("Switch to iOS player for Picture in Picture")
+                        } else {
+                            Button { settings = true } label: { Image(systemName: "waveform") }
+                        }
                         Spacer()
                         Button { fit = fit == "Fit" ? "Fill" : "Fit"; zoom = 1; reveal() } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -442,6 +452,20 @@ struct AvCinema: View {
     private var options: some View {
         NavigationStack {
             Form {
+                Section("Up Next") {
+                    if let choose, !queue.isEmpty {
+                        NavigationLink("Playlist · \(queue.count)") {
+                            List {
+                                ForEach(queueOrder, id: \.self) { video in
+                                    Button { settings = false; choose(video) } label: {
+                                        Label(video.lastPathComponent, systemImage: video == url ? "play.circle.fill" : "film")
+                                    }.disabled(video == url)
+                                }.onMove { from, to in var order = queueOrder; order.move(fromOffsets: from, toOffset: to); reorder?(order) }
+                            }.navigationTitle("Playlist").toolbar { EditButton() }
+                        }
+                    }
+                    Toggle("Continue audio in background", isOn: $background)
+                }
                 Picker("Sleep Timer", selection: $sleepMinutes) {
                     Text("Off").tag(0)
                     ForEach([10, 20, 30, 60], id: \.self) { Text("\($0) minutes").tag($0) }
@@ -470,7 +494,7 @@ struct AvCinema: View {
                     Text("Pinch to zoom. Hold for 2× speed.")
                 }.font(.subheadline)
             }.tint(.teal)
-            .navigationTitle("Playback").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Playback options").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { settings = false } }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "srt") ?? .plainText, UTType(filenameExtension: "vtt") ?? .plainText]) { result in

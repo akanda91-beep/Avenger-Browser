@@ -11,6 +11,27 @@ final class AvLock: ObservableObject {
     private var cover: UIWindow?
     private var background: Date?
     private var locked = false
+    @Published var protectPrivate = UserDefaults.standard.bool(forKey: "lock.private")
+    @Published var protectFiles = UserDefaults.standard.bool(forKey: "lock.files")
+    var privateVisible = false
+    var vaultVisible = false
+    var filesVisible = 0
+    var protected: Bool { enabled || (protectPrivate && privateVisible) || (protectFiles && filesVisible > 0) }
+    func authorize(_ reason: String, then: @escaping () -> Void) {
+        guard !busy else { return }
+        busy = true
+        let auth = LAContext()
+        context = auth
+        Task { @MainActor in
+            defer { busy = false; context = nil }
+            do {
+                if try await auth.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason), background == nil, !locked {
+                    message = ""
+                    then()
+                }
+            } catch { message = "Authentication cancelled or unavailable." }
+        }
+    }
     @Published var cold = UserDefaults.standard.bool(forKey: "lock.enabled")
     private var context: LAContext?
 
@@ -21,12 +42,12 @@ final class AvLock: ObservableObject {
         }
         if cold { if phase == .active { background = nil }; return }
         if phase != .active {
-            if enabled { show() }
+            if protected || vaultVisible || UserDefaults.standard.bool(forKey: "lock.preview") { show() }
             return
         }
-        guard enabled else { hide(); return }
+        guard protected || locked else { background = nil; hide(); return }
         if let background {
-            let timeout = 0
+            let timeout = UserDefaults.standard.integer(forKey: "lock.delay")
             let elapsed = Date().timeIntervalSince(background)
             locked = locked || elapsed < 0 || elapsed >= Double(timeout)
         }
@@ -81,11 +102,30 @@ struct AvUnlock: View {
 }
 
 struct AvLockSettings: View {
+    @AppStorage("lock.delay") private var seconds = 0
+    @AppStorage("lock.preview") private var previews = false
     @ObservedObject var lock = AvLock.shared
     var body: some View {
         Form {
             Section {
                 Button(lock.enabled ? "Disable App Lock" : "Enable App Lock") { lock.verify(changeSetting: true) }.disabled(lock.busy)
+                Toggle("Lock private tabs", isOn: Binding(get: { lock.protectPrivate }, set: { value in
+                    lock.authorize("Change private tab protection") {
+                        lock.protectPrivate = value
+                        UserDefaults.standard.set(value, forKey: "lock.private")
+                    }
+                }))
+                Toggle("Lock Downloads", isOn: Binding(get: { lock.protectFiles }, set: { value in
+                    lock.authorize("Change download protection") {
+                        lock.protectFiles = value
+                        UserDefaults.standard.set(value, forKey: "lock.files")
+                    }
+                }))
+                Toggle("Hide app previews", isOn: $previews)
+                Picker("Lock after leaving", selection: $seconds) {
+                    Text("Immediately").tag(0)
+                    ForEach([1,5,15], id: \.self) { Text("\($0) min").tag($0 * 60) }
+                }
                 if !lock.message.isEmpty { Text(lock.message).foregroundColor(.red) }
             } footer: { Text("Protect all Avenger screens, including private tabs and downloads, with Face ID, Touch ID or your device passcode. Files shared outside the app remain accessible.") }
         }
@@ -129,16 +169,29 @@ private enum AvKeychain {
 }
 
 struct AvPasswords: View {
+    var site = ""
+    @AppStorage("vault.idle") private var timeout = 60
+    @State private var opened = Date()
+    private var matches: [AvLogin] {
+        entries.filter { entry in
+            let host = URL(string: entry.site.contains("://") ? entry.site : "https://" + entry.site)?.host?.lowercased()
+            return (site.isEmpty || host == site.lowercased()) && (filter.isEmpty || entry.site.localizedCaseInsensitiveContains(filter) || entry.username.localizedCaseInsensitiveContains(filter))
+        }
+    }
     @Environment(\.scenePhase) private var phase
     @State private var entries: [AvLogin] = []
     @State private var session: LAContext?
     @State private var pending: LAContext?
     @State private var draft: AvLogin?
     @State private var failure = false
+    @State private var duplicateLogin = false
     @State private var filter = ""
     var body: some View {
         Form {
             Section("Apple AutoFill") {
+                Label("Apple Passwords", systemImage: "key.fill").font(.headline)
+                DisclosureGroup("Passkeys guide") { Text("Select Create a passkey on a supported site. Confirm the website and account in the iOS prompt. Choose Sign in with a passkey when returning.") }
+                DisclosureGroup("Password security tips") { Text("Use a unique password for each site. Store recovery codes separately. Check the exact domain before signing in.") }
                 Text("Enable AutoFill Passwords and Passkeys in iPhone Settings. Tap a supported sign-in field to use the keyboard’s password suggestions.")
             }
             Section("Avenger Vault") {
@@ -147,12 +200,21 @@ struct AvPasswords: View {
                     Text("Manual entries stay on this device. Removing your passcode can erase access. Entries do not sync or fill websites automatically.").font(.footnote)
                 } else {
                     Button("Lock Now", action: close)
-                    Button("Add Login") { draft = AvLogin() }
+                    Picker("Auto-lock after opening", selection: $timeout) {
+                        ForEach([1,2,5,10], id: \.self) { Text("\($0) min").tag($0 * 60) }
+                    }
+                    if !site.isEmpty { Label(site, systemImage: "globe") }
+                    Button(site.isEmpty ? "Add Login" : "Save login for this website") { draft = AvLogin(site: site) }
+                    DisclosureGroup("Password Health") {
+                        LabeledContent("Shorter than 12 characters", value: String(matches.filter { $0.password.count < 12 }.count))
+                        LabeledContent("Reused", value: String(matches.filter { item in entries.contains { $0.id != item.id && $0.password == item.password } }.count))
+                    }
                     TextField("Filter by website", text: $filter)
-                    ForEach(entries.filter { filter.isEmpty || $0.site.localizedCaseInsensitiveContains(filter) }) { entry in
+                    ForEach(matches) { entry in
                         Button { draft = entry } label: {
                             VStack(alignment: .leading) {
                                 Text(entry.site).bold()
+                                if entry.password.count < 12 { Text("Short password").foregroundColor(.orange) }
                                 Text(entry.username).foregroundStyle(.secondary)
                                 if entries.contains(where: { $0.id != entry.id && $0.password == entry.password }) {
                                     Label("Reused password", systemImage: "exclamationmark.triangle").foregroundColor(.orange)
@@ -166,11 +228,16 @@ struct AvPasswords: View {
         .sheet(item: $draft) { entry in
             AvLoginEditor(entry: entry, existing: entries.contains { $0.id == entry.id }, commit: save)
         }
+        .alert("Login already exists. Open the existing account to update it.", isPresented: $duplicateLogin) { Button("OK") {} }
         .alert("Unable to access Keychain. Check your device passcode and try again.", isPresented: $failure) { Button("OK") {} }
-        .onChange(of: phase) { if $0 == .background || ($0 == .inactive && session != nil) { close() } }
+        .onChange(of: phase) { if $0 == .background { close() } }
         .onDisappear { close() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now in
+            if session != nil && now.timeIntervalSince(opened) >= Double(timeout) { close() }
+        }
     }
     private func close() {
+        AvLock.shared.vaultVisible = false
         pending?.invalidate(); pending = nil
         session?.invalidate(); session = nil
         entries = []; draft = nil; filter = ""
@@ -184,14 +251,17 @@ struct AvPasswords: View {
                 guard try await auth.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open your Avenger passwords"), pending === auth else { return }
                 let records = try await Task.detached { try AvKeychain.read(auth) }.value
                 guard pending === auth else { return }
-                entries = records; session = auth
+                AvLock.shared.vaultVisible = true; opened = Date(); entries = records; session = auth
             } catch { if pending === auth { failure = true } }
         }
     }
     private func save(_ entry: AvLogin, remove: Bool) {
         guard let session else { return }
         var updated = entries.filter { $0.id != entry.id }
-        if !remove { updated.append(entry) }
+        if !remove {
+            guard !updated.contains(where: { $0.site.lowercased() == entry.site.lowercased() && $0.username == entry.username }) else { duplicateLogin = true; draft = nil; return }
+            updated.append(entry)
+        }
         do {
             try AvKeychain.save(updated, session)
             entries = updated; draft = nil
@@ -206,6 +276,19 @@ private struct AvLoginEditor: View {
     let commit: (AvLogin, Bool) -> Void
     @State private var reveal = false
     @State private var confirm = false
+    @State private var saving = false
+    @State private var checking = false
+    private func verify(_ action: @escaping () -> Void) {
+        guard !checking else { return }
+        checking = true
+        Task { @MainActor in
+            defer { checking = false }
+            if (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Access this password")) == true { action() }
+        }
+    }
+    private func copy(_ text: String) {
+        UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(30)])
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -213,7 +296,11 @@ private struct AvLoginEditor: View {
                 TextField("Username", text: $entry.username)
                 if reveal { TextField("Password", text: $entry.password) }
                 else { SecureField("Password", text: $entry.password) }
-                Toggle("Show Password", isOn: $reveal)
+                Button(reveal ? "Hide password" : "Reveal password") {
+                    if reveal { reveal = false } else { verify { reveal = true } }
+                }
+                Button("Copy username") { copy(entry.username) }
+                Button("Copy password for 30 seconds") { verify { copy(entry.password) } }
                 Button("Generate 24 Characters") {
                     let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%+-_")
                     entry.password = String((0..<24).map { _ in alphabet.randomElement()! })
@@ -223,9 +310,33 @@ private struct AvLoginEditor: View {
             .navigationTitle(existing ? "Edit Login" : "New Login")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save") { commit(entry, false) }.disabled(entry.site.isEmpty || entry.password.isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { saving = true }.disabled(entry.site.isEmpty || entry.password.isEmpty) }
+            }
+             .confirmationDialog(existing ? "Update this login?" : "Save to Avenger Vault?", isPresented: $saving, titleVisibility: .visible) {
+                Button(existing ? "Update password" : "Save password") { commit(entry, false) }
+                Button("Not now", role: .cancel) {}
             }
             .confirmationDialog("Delete this login?", isPresented: $confirm) { Button("Delete", role: .destructive) { commit(entry, true) } }
         }
+    }
+}
+
+struct AvFilesGate<Content: View>: View {
+    @ObservedObject private var lock = AvLock.shared
+    @State private var open = false
+    let content: () -> Content
+    init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
+    var body: some View {
+        Group {
+            if open || !lock.protectFiles { content() }
+            else {
+                VStack(spacing: 16) {
+                    Image(systemName: "lock.shield").font(.largeTitle)
+                    Button("Unlock Downloads") { lock.authorize("Open Downloads") { open = true } }.buttonStyle(.borderedProminent)
+                }
+            }
+        }.onAppear { lock.filesVisible += 1 }
+        .onDisappear { lock.filesVisible = max(0,lock.filesVisible-1) }
+        .onChange(of: lock.protectFiles) { _ in open = false }
     }
 }
