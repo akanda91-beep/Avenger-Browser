@@ -12,6 +12,7 @@ final class AvLock: ObservableObject {
     private var cover: UIWindow?
     private var background: Date?
     private var locked = false
+    var readyForCommand: Bool { !cold && !busy && !locked && cover == nil && background == nil }
     @Published var protectPrivate = UserDefaults.standard.bool(forKey: "lock.private")
     @Published var protectFiles = UserDefaults.standard.bool(forKey: "lock.files")
     var privateVisible = false

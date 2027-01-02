@@ -3604,7 +3604,7 @@ private struct AvSettingsSheet: View {
                 browser
                 privacy
                 media
-                if !search.isEmpty && !["appearance theme wallpaper homepage dark toolbar","browsing mobile desktop search engine google suggestions","tabs sessions restore suspend memory low power battery performance timer reduce motion pin group","app lock face id passcode touch","passwords vault autofill login generator","web protection blocker tracking https http clean links ads pop-ups standard strict custom fraud warnings","website permissions pop-ups ads sites camera microphone location","clear browsing data history cookies cache counters","storage large files space size cleanup","downloads pdf wifi queue simultaneous","video player resume next autoplay","advanced reset preferences performance web protection playback search","about avenger version build vlc"].contains(where: { matches($0) }) {
+                if !search.isEmpty && !["appearance theme wallpaper homepage dark toolbar","browsing mobile desktop search engine google suggestions","tabs sessions restore suspend memory low power battery performance timer reduce motion pin group","app lock face id passcode touch","passwords vault autofill login generator","web protection blocker tracking https http clean links ads pop-ups standard strict custom fraud warnings","website permissions pop-ups ads sites camera microphone location","clear browsing data history cookies cache counters","storage large files space size cleanup","downloads pdf wifi queue simultaneous","video player resume next autoplay","advanced reset preferences performance web protection playback search","siri & shortcuts voice automation private tab website downloads","about avenger version build vlc"].contains(where: { matches($0) }) {
                     Label("No settings found", systemImage: "magnifyingglass").foregroundStyle(.secondary)
                 }
                 Section {
@@ -3617,6 +3617,7 @@ private struct AvSettingsSheet: View {
                             Button("Reset", role: .destructive) { provider = .google; remoteSuggestions = false; resume = true; next = false }
                         }
                     }
+                    row("Siri & Shortcuts", "waveform.circle.fill", .indigo, "voice automation private tab website downloads") { AvShortcutsGuide() }
                     row("About Avenger", "info.circle", .teal, "version build VLC") {
                         Form {
                             LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-")
@@ -3643,6 +3644,24 @@ private struct AvQueueOptions: View {
             Stepper("Simultaneous downloads: \(dl.limit)", value: $dl.limit, in: 1...6)
             Button("Rescan Download Folder") { dl.rescan() }
         }
+    }
+}
+
+private enum AvCacheSize {
+    static func measure(_ fm: FileManager) -> Int64? {
+        var webBytes: Int64?
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let keys: [URLResourceKey] = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]
+            for path in ["WebKit", (Bundle.main.bundleIdentifier ?? "Avenger") + "/WebKit"] {
+                let root = caches.appendingPathComponent(path, isDirectory: true)
+                guard let iterator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+                for case let file as URL in iterator {
+                    guard let v = try? file.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, v.isSymbolicLink != true, let length = v.fileSize else { continue }
+                    webBytes = (webBytes ?? 0) + Int64(length)
+                }
+            }
+        }
+        return webBytes
     }
 }
 
@@ -3694,18 +3713,7 @@ private struct AvStoragePanel: View {
                           v.isRegularFile == true, v.isSymbolicLink != true, let date = v.contentModificationDate else { return false }
                     return date.timeIntervalSinceNow < -604800
                 }
-                var webBytes: Int64?
-                if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                    let keys: [URLResourceKey] = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]
-                    for path in ["WebKit", (Bundle.main.bundleIdentifier ?? "Avenger") + "/WebKit"] {
-                        let root = caches.appendingPathComponent(path, isDirectory: true)
-                        guard let iterator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
-                        for case let file as URL in iterator {
-                            guard let v = try? file.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, v.isSymbolicLink != true, let length = v.fileSize else { continue }
-                            webBytes = (webBytes ?? 0) + Int64(length)
-                        }
-                    }
-                }
+                let webBytes = AvCacheSize.measure(fm)
                 return (measured,matching,old,webBytes)
             }.value
             webCache = report.3; sizes = report.0; duplicate = report.1; stale = report.2; scanning = false
@@ -6352,6 +6360,51 @@ struct ContentView: View {
 }
 
 private struct AvLoadedBrowser: View {
+    @ObservedObject private var inbox = AvCommandInbox.shared
+
+    @MainActor private func deliver(_ ticket: UUID) async {
+        for _ in 0..<360 {
+            if Task.isCancelled || inbox.ticket != ticket { return }
+            if UIApplication.shared.applicationState == .active, AvLock.shared.readyForCommand,
+               !showSettings, !showDownloads, !quick, !vault, !reader, !voice, !isTransitioning,
+               !showAddFav, !showShare, !customize, dl.pending == nil, playFile == nil, qlFile == nil,
+               !vm.showVideoPicker, !isCapturing, shotResult == nil, expFile == nil {
+                guard let command = inbox.take(ticket) else { return }
+                if case .launch = command { return }
+                focused = false
+                sitePanel = false
+                showTabs = false
+                switcherVisible = false
+                switch command {
+                case .launch: break
+                case .newTab:
+                    vm.startSection = .favorites
+                    _ = vm.newTab()
+                case .privateTab:
+                    let enter = {
+                        AvLock.shared.privateVisible = true
+                        vm.isPrivate = true
+                        vm.startSection = .favorites
+                        _ = vm.newTab(true)
+                    }
+                    if AvLock.shared.protectPrivate { AvLock.shared.authorize("Open a private tab", then: enter) }
+                    else { enter() }
+                case .downloads: showDownloads = true
+                case .search(let text):
+                    let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !query.isEmpty, let url = AvSearchProvider.current.url(query) else { vm.showToast("Enter a search first"); return }
+                    _ = vm.newTab()
+                    openURL(url.absoluteString)
+                case .website(let text):
+                    guard let url = AvCommand.websiteURL(text) else { vm.showToast("Enter a valid HTTPS website"); return }
+                    _ = vm.newTab()
+                    openURL(url.absoluteString)
+                }
+                return
+            }
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+        }
+    }
     @AppStorage("av.lessMotion") private var lessMotion = false
     @AppStorage("av.shortcut") private var shortcut = "Automatic"
     @State private var quick = false
@@ -6633,6 +6686,7 @@ private struct AvLoadedBrowser: View {
             }
         }
         .sheet(isPresented: $showSettings) { AvSettingsSheet(vm: vm) }
+        .task(id: inbox.ticket) { await deliver(inbox.ticket) }
         .sheet(isPresented: $quick, onDismiss: { let action = afterQuick; afterQuick = nil; action?() }) { quickPanel }
         .sheet(isPresented: $reader) { if let page = vm.activeTab.resident { AvReaderSheet(page: page) } }
         .sheet(isPresented: $voice) { AvVoiceSheet { query in if let url = AvSearchProvider.current.url(query) { openURL(url.absoluteString) } } }
