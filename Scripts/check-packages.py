@@ -6,7 +6,7 @@ from pathlib import Path
 
 expected = {
     "https://github.com/weichsel/zipfoundation": "0.9.21",
-    "https://github.com/tylerjonesio/vlckit-spm": "3.6.0",
+    "https://github.com/videolan/vlckit": "4.0.0-a22",
 }
 lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 for pin in lock["pins"]:
