@@ -16,9 +16,9 @@ packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     exactVersion: 0.9.21
-  VLCKitSPM:
-    url: https://github.com/tylerjonesio/vlckit-spm
-    exactVersion: 3.6.0
+  VLCKit:
+    url: https://github.com/videolan/vlckit
+    exactVersion: 4.0.0-a22
 
 targets:
   DesktopBrowser:
@@ -33,8 +33,8 @@ targets:
     dependencies:
       - package: ZIPFoundation
         product: ZIPFoundation
-      - package: VLCKitSPM
-        product: VLCKitSPM
+      - package: VLCKit
+        product: VLCKit
     info:
       path: Info.plist
       properties:
@@ -67,4 +67,5 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/AvSurface.h
         ENABLE_BITCODE: "NO"
